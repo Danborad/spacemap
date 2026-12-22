@@ -103,7 +103,7 @@ func TestDuplicateAsyncEndpoints(t *testing.T) {
 	defer database.Close()
 
 	cfg := &config.Config{
-		Version:  "2.5.0",
+		Version:  "2.5.1",
 		DataDir:  dataDir,
 		Platform: config.PlatformDocker,
 	}

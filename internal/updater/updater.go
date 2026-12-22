@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -35,6 +36,44 @@ const (
 	backgroundInterval  = 6 * time.Hour
 )
 
+// ProxyPreset 描述内置可选的 GitHub 下载加速代理节点。
+type ProxyPreset struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	URL   string `json:"url"`
+}
+
+// ProxyTestResult 描述单个加速代理节点的测速结果。
+type ProxyTestResult struct {
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	URL       string `json:"url"`
+	OK        bool   `json:"ok"`
+	LatencyMs int64  `json:"latencyMs"`
+	Error     string `json:"error,omitempty"`
+}
+
+// DefaultProxyPresets 返回内置公开 GitHub 加速代理节点（含自动回退与直连）。
+func DefaultProxyPresets() []ProxyPreset {
+	return []ProxyPreset{
+		{ID: "auto", Label: "自动加速（推荐 · 依次尝试可用节点并回退直连）", URL: "auto"},
+		{ID: "direct", Label: "直连 GitHub（不使用代理）", URL: ""},
+		{ID: "hk_gh_proxy_org", Label: "HK gh-proxy.org（香港节点）", URL: "https://hk.gh-proxy.org/"},
+		{ID: "gh_proxy_org", Label: "gh-proxy.org（主节点）", URL: "https://gh-proxy.org/"},
+		{ID: "cdn_gh_proxy_org", Label: "CDN gh-proxy.org（CDN 节点）", URL: "https://cdn.gh-proxy.org/"},
+		{ID: "hk_gh_proxy_com", Label: "HK gh-proxy.com（香港备用）", URL: "https://hk.gh-proxy.com/"},
+		{ID: "gh_proxy_com", Label: "gh-proxy.com（备用节点）", URL: "https://gh-proxy.com/"},
+		{ID: "tvv_tw", Label: "tvv.tw（公益节点）", URL: "https://tvv.tw/"},
+		{ID: "gh_ddlc_top", Label: "gh.ddlc.top（公益节点）", URL: "https://gh.ddlc.top/"},
+		{ID: "ghfile_geekertao", Label: "ghfile.geekertao.top（公益节点）", URL: "https://ghfile.geekertao.top/"},
+	}
+}
+
+type downloadCandidate struct {
+	URL   string
+	Label string
+}
+
 // UpdateConfig 描述应用在线更新设置。
 type UpdateConfig struct {
 	Repo        string `json:"repo"`
@@ -44,18 +83,18 @@ type UpdateConfig struct {
 
 // UpdateStatus 描述当前更新检测与执行状态。
 type UpdateStatus struct {
-	CurrentVersion string `json:"currentVersion"`
-	LatestVersion  string `json:"latestVersion"`
-	HasUpdate      bool   `json:"hasUpdate"`
-	CanSelfUpdate  bool   `json:"canSelfUpdate"`
-	SelfUpdateTip  string `json:"selfUpdateTip"`
-	Arch           string `json:"arch"`
-	Platform       string `json:"platform"`
-	PlatformLabel  string `json:"platformLabel"`
-	RepoURL        string `json:"repoUrl"`
-	ReleaseURL     string `json:"releaseUrl"`
-	ReleaseNotes   string `json:"releaseNotes"`
-	PublishedAt    string `json:"publishedAt"`
+	CurrentVersion        string `json:"currentVersion"`
+	LatestVersion         string `json:"latestVersion"`
+	HasUpdate             bool   `json:"hasUpdate"`
+	CanSelfUpdate         bool   `json:"canSelfUpdate"`
+	SelfUpdateTip         string `json:"selfUpdateTip"`
+	Arch                  string `json:"arch"`
+	Platform              string `json:"platform"`
+	PlatformLabel         string `json:"platformLabel"`
+	RepoURL               string `json:"repoUrl"`
+	ReleaseURL            string `json:"releaseUrl"`
+	ReleaseNotes          string `json:"releaseNotes"`
+	PublishedAt           string `json:"publishedAt"`
 	DownloadURL           string `json:"downloadUrl"`
 	ChecksumURL           string `json:"checksumUrl"`
 	AssetName             string `json:"assetName"`
@@ -67,6 +106,8 @@ type UpdateStatus struct {
 	ProgressPct           int    `json:"progressPct"`
 	Downloaded            int64  `json:"downloaded"`
 	TotalBytes            int64  `json:"totalBytes"`
+	ActiveSource          string `json:"activeSource,omitempty"`
+	DownloadSpeed         int64  `json:"downloadSpeed,omitempty"`
 	Message               string `json:"message"`
 }
 
@@ -89,6 +130,7 @@ type Manager struct {
 	conf            UpdateConfig
 	status          UpdateStatus
 	checksumMayMiss bool
+	cancelDownload  context.CancelFunc
 	stopCh          chan struct{}
 }
 
@@ -382,11 +424,42 @@ func parseSemverParts(v string) []int {
 	return out
 }
 
+// CancelDownload 中止当前正在进行的更新包下载。
+func (m *Manager) CancelDownload() bool {
+	m.mu.Lock()
+	if m.status.State != "downloading" || m.cancelDownload == nil {
+		m.mu.Unlock()
+		return false
+	}
+	m.status.Message = "正在取消下载..."
+	cancel := m.cancelDownload
+	m.mu.Unlock()
+	cancel()
+	return true
+}
+
+func (m *Manager) downloadHTTPClient() *http.Client {
+	if m.httpClient != nil && m.httpClient.Transport != nil {
+		return &http.Client{Transport: m.httpClient.Transport}
+	}
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   12 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   12 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		ExpectContinueTimeout: 2 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+	return &http.Client{Transport: transport}
+}
+
 // ApplyProxy 为外部下载链接拼接可选代理前缀。
 func ApplyProxy(rawURL, proxyPrefix string) string {
 	rawURL = strings.TrimSpace(rawURL)
 	prefix := strings.TrimSpace(proxyPrefix)
-	if prefix == "" || rawURL == "" {
+	if prefix == "" || strings.EqualFold(prefix, "auto") || rawURL == "" {
 		return rawURL
 	}
 	if !strings.HasPrefix(prefix, "http://") && !strings.HasPrefix(prefix, "https://") {
@@ -399,6 +472,244 @@ func ApplyProxy(rawURL, proxyPrefix string) string {
 		return rawURL
 	}
 	return prefix + rawURL
+}
+
+func isPublicGitHubURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "github.com" || host == "api.github.com" || strings.HasSuffix(host, ".githubusercontent.com")
+}
+
+func isGitHubAPIURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	return strings.ToLower(u.Hostname()) == "api.github.com"
+}
+
+func normalizeProxyPrefix(prefix string) string {
+	p := strings.TrimSpace(prefix)
+	if p == "" || strings.EqualFold(p, "auto") {
+		return p
+	}
+	if !strings.HasPrefix(p, "http://") && !strings.HasPrefix(p, "https://") {
+		p = "https://" + p
+	}
+	if !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	return p
+}
+
+func isBuiltinProxyURL(prefix string) bool {
+	norm := strings.ToLower(normalizeProxyPrefix(prefix))
+	if norm == "" || norm == "auto" {
+		return false
+	}
+	for _, p := range DefaultProxyPresets() {
+		if strings.HasPrefix(p.URL, "http://") || strings.HasPrefix(p.URL, "https://") {
+			if strings.ToLower(normalizeProxyPrefix(p.URL)) == norm {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func proxyDisplayLabel(prefix string) string {
+	norm := normalizeProxyPrefix(prefix)
+	for _, p := range DefaultProxyPresets() {
+		if strings.HasPrefix(p.URL, "http://") || strings.HasPrefix(p.URL, "https://") {
+			if strings.EqualFold(normalizeProxyPrefix(p.URL), norm) {
+				return p.ID
+			}
+		}
+	}
+	if u, err := url.Parse(norm); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return norm
+}
+
+func buildCandidateSources(rawURL, proxyPrefix string, allowAutoPresets bool) []downloadCandidate {
+	rawURL = strings.TrimSpace(rawURL)
+	prefix := strings.TrimSpace(proxyPrefix)
+	if rawURL == "" {
+		return nil
+	}
+
+	if strings.EqualFold(prefix, "auto") {
+		if allowAutoPresets && isPublicGitHubURL(rawURL) && !isGitHubAPIURL(rawURL) {
+			out := make([]downloadCandidate, 0, len(DefaultProxyPresets()))
+			for _, p := range DefaultProxyPresets() {
+				if !strings.HasPrefix(p.URL, "http://") && !strings.HasPrefix(p.URL, "https://") {
+					continue
+				}
+				label := p.Label
+				if idx := strings.Index(label, "（"); idx > 0 {
+					label = label[:idx]
+				}
+				out = append(out, downloadCandidate{
+					URL:   ApplyProxy(rawURL, p.URL),
+					Label: label,
+				})
+			}
+			out = append(out, downloadCandidate{URL: rawURL, Label: "GitHub 直连"})
+			return out
+		}
+		return []downloadCandidate{{URL: rawURL, Label: "GitHub 直连"}}
+	}
+
+	if prefix != "" {
+		// 内置文件加速代理通常不支持代理 api.github.com，检测版本接口时跳过避免无效 403/超时
+		if isGitHubAPIURL(rawURL) && isBuiltinProxyURL(prefix) {
+			return []downloadCandidate{{URL: rawURL, Label: "GitHub 直连"}}
+		}
+		if allowAutoPresets || !isGitHubAPIURL(rawURL) {
+			label := proxyDisplayLabel(prefix)
+			for _, p := range DefaultProxyPresets() {
+				if strings.HasPrefix(p.URL, "http://") || strings.HasPrefix(p.URL, "https://") {
+					if strings.EqualFold(normalizeProxyPrefix(p.URL), normalizeProxyPrefix(prefix)) {
+						label = p.Label
+						if idx := strings.Index(label, "（"); idx > 0 {
+							label = label[:idx]
+						}
+						break
+					}
+				}
+			}
+			return []downloadCandidate{
+				{URL: ApplyProxy(rawURL, prefix), Label: label},
+				{URL: rawURL, Label: "GitHub 直连"},
+			}
+		}
+	}
+
+	return []downloadCandidate{{URL: rawURL, Label: "GitHub 直连"}}
+}
+
+// TestProxies 并发探测内置公开加速节点与直连的延迟，返回结果列表（按预设顺序）和最快可用代理 URL。
+func (m *Manager) TestProxies(ctx context.Context) ([]ProxyTestResult, string) {
+	conf := m.GetConfig()
+	m.mu.Lock()
+	checksumURL := m.status.ChecksumURL
+	m.mu.Unlock()
+
+	probeTarget := strings.TrimSpace(checksumURL)
+	useNoRedirect := false
+	if probeTarget == "" {
+		rawRepo := strings.TrimSpace(conf.Repo)
+		if strings.HasPrefix(rawRepo, "http://") || strings.HasPrefix(rawRepo, "https://") {
+			probeTarget = rawRepo
+		} else {
+			webBase := strings.TrimRight(m.githubWebBase, "/")
+			if webBase == "" {
+				webBase = "https://github.com"
+			}
+			probeTarget = fmt.Sprintf("%s/%s/releases/latest", webBase, strings.Trim(rawRepo, "/"))
+			useNoRedirect = true
+		}
+	}
+
+	var list []ProxyPreset
+	for _, p := range DefaultProxyPresets() {
+		if p.ID == "auto" {
+			continue
+		}
+		list = append(list, p)
+	}
+	curPrefix := strings.TrimSpace(conf.ProxyPrefix)
+	if curPrefix != "" && !strings.EqualFold(curPrefix, "auto") && !isBuiltinProxyURL(curPrefix) {
+		list = append(list, ProxyPreset{
+			ID:    "custom",
+			Label: "当前自定义节点",
+			URL:   normalizeProxyPrefix(curPrefix),
+		})
+	}
+
+	results := make([]ProxyTestResult, len(list))
+	var wg sync.WaitGroup
+	for i, preset := range list {
+		wg.Add(1)
+		go func(idx int, p ProxyPreset) {
+			defer wg.Done()
+			res := ProxyTestResult{
+				ID:    p.ID,
+				Label: p.Label,
+				URL:   p.URL,
+			}
+			targetURL := probeTarget
+			if p.URL != "" {
+				targetURL = ApplyProxy(probeTarget, p.URL)
+			}
+
+			probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			defer cancel()
+
+			client := &http.Client{
+				Timeout:   6 * time.Second,
+				Transport: m.downloadHTTPClient().Transport,
+			}
+			if useNoRedirect {
+				client.CheckRedirect = func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				}
+			}
+
+			start := time.Now()
+			req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, targetURL, nil)
+			if err != nil {
+				res.Error = err.Error()
+				results[idx] = res
+				return
+			}
+			req.Header.Set("User-Agent", "SpaceMap-Updater/"+m.cfg.Version)
+			resp, err := client.Do(req)
+			if err != nil {
+				res.Error = "连接超时或失败"
+				results[idx] = res
+				return
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			res.LatencyMs = time.Since(start).Milliseconds()
+
+			if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+				res.OK = true
+			} else {
+				res.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+			}
+			results[idx] = res
+		}(i, preset)
+	}
+	wg.Wait()
+
+	var fastestProxyURL string
+	var bestProxyLatency int64 = 1<<62 - 1
+	var directOK bool
+	var directLatency int64
+	for _, r := range results {
+		if !r.OK {
+			continue
+		}
+		if r.URL == "" {
+			directOK = true
+			directLatency = r.LatencyMs
+			continue
+		}
+		if r.LatencyMs < bestProxyLatency {
+			bestProxyLatency = r.LatencyMs
+			fastestProxyURL = r.URL
+		}
+	}
+	if directOK && (fastestProxyURL == "" || directLatency < bestProxyLatency) {
+		return results, ""
+	}
+	return results, fastestProxyURL
 }
 
 type githubRelease struct {
@@ -589,14 +900,10 @@ func (m *Manager) fetchReleaseViaWebRedirect(ctx context.Context, repoSlug, prox
 		},
 	}
 
-	urls := make([]string, 0, 2)
-	if proxyPrefix != "" {
-		urls = append(urls, ApplyProxy(latestURL, proxyPrefix))
-	}
-	urls = append(urls, latestURL)
-
+	cands := buildCandidateSources(latestURL, proxyPrefix, true)
 	var lastErr error
-	for _, u := range urls {
+	for _, cand := range cands {
+		u := cand.URL
 		for _, method := range []string{http.MethodHead, http.MethodGet} {
 			req, err := http.NewRequestWithContext(ctx, method, u, nil)
 			if err != nil {
@@ -685,14 +992,10 @@ func (m *Manager) fetchReleaseViaWebRedirect(ctx context.Context, repoSlug, prox
 }
 
 func (m *Manager) fetchRelease(ctx context.Context, apiURL, proxyPrefix string) (*githubRelease, error) {
-	urls := make([]string, 0, 2)
-	if proxyPrefix != "" {
-		urls = append(urls, ApplyProxy(apiURL, proxyPrefix))
-	}
-	urls = append(urls, apiURL)
-
+	cands := buildCandidateSources(apiURL, proxyPrefix, false)
 	var lastErr error
-	for _, u := range urls {
+	for _, cand := range cands {
+		u := cand.URL
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			lastErr = err
@@ -752,19 +1055,40 @@ func (m *Manager) StartApply() error {
 		m.mu.Unlock()
 		return errors.New("当前已是最新版本，无需更新")
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	m.status.State = "downloading"
 	m.status.ProgressPct = 0
 	m.status.Downloaded = 0
+	m.status.DownloadSpeed = 0
+	m.status.ActiveSource = ""
 	m.status.Message = "正在准备下载新版本..."
+	m.cancelDownload = cancel
 	m.mu.Unlock()
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
+		defer func() {
+			cancel()
+			m.mu.Lock()
+			m.cancelDownload = nil
+			m.mu.Unlock()
+		}()
 		if err := m.applyInternal(ctx, needCheck); err != nil {
+			if errors.Is(err, context.Canceled) {
+				m.mu.Lock()
+				m.status.State = "available"
+				m.status.ProgressPct = 0
+				m.status.Downloaded = 0
+				m.status.DownloadSpeed = 0
+				m.status.ActiveSource = ""
+				m.status.Message = "已取消下载，可切换加速代理后重新尝试"
+				m.mu.Unlock()
+				return
+			}
 			log.Printf("在线更新失败: %v", err)
 			m.mu.Lock()
 			m.status.State = "error"
+			m.status.DownloadSpeed = 0
+			m.status.ActiveSource = ""
 			m.status.Message = err.Error()
 			m.mu.Unlock()
 		}
@@ -918,20 +1242,41 @@ func (m *Manager) StartDownloadPackage(targetDir string) error {
 		m.mu.Unlock()
 		return errors.New("当前已是最新版本，无需下载安装包")
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	m.status.State = "downloading"
 	m.status.ProgressPct = 0
 	m.status.Downloaded = 0
+	m.status.DownloadSpeed = 0
+	m.status.ActiveSource = ""
 	m.status.DownloadedPackagePath = ""
 	m.status.Message = "正在准备下载 .upk 安装包..."
+	m.cancelDownload = cancel
 	m.mu.Unlock()
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
+		defer func() {
+			cancel()
+			m.mu.Lock()
+			m.cancelDownload = nil
+			m.mu.Unlock()
+		}()
 		if _, err := m.downloadPackageInternal(ctx, targetDir, needCheck); err != nil {
+			if errors.Is(err, context.Canceled) {
+				m.mu.Lock()
+				m.status.State = "available"
+				m.status.ProgressPct = 0
+				m.status.Downloaded = 0
+				m.status.DownloadSpeed = 0
+				m.status.ActiveSource = ""
+				m.status.Message = "已取消下载，可切换加速代理后重新尝试"
+				m.mu.Unlock()
+				return
+			}
 			log.Printf("下载 .upk 安装包失败: %v", err)
 			m.mu.Lock()
 			m.status.State = "error"
+			m.status.DownloadSpeed = 0
+			m.status.ActiveSource = ""
 			m.status.Message = err.Error()
 			m.mu.Unlock()
 		}
@@ -1044,14 +1389,13 @@ func (m *Manager) downloadPackageInternal(ctx context.Context, targetDir string,
 }
 
 func (m *Manager) fetchExpectedSHA256(ctx context.Context, checksumURL, proxyPrefix, assetName string) (string, error) {
-	urls := make([]string, 0, 2)
-	if proxyPrefix != "" {
-		urls = append(urls, ApplyProxy(checksumURL, proxyPrefix))
-	}
-	urls = append(urls, checksumURL)
-
+	cands := buildCandidateSources(checksumURL, proxyPrefix, true)
 	var lastErr error
-	for _, u := range urls {
+	for _, cand := range cands {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		u := cand.URL
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			lastErr = err
@@ -1098,14 +1442,21 @@ func (m *Manager) fetchExpectedSHA256(ctx context.Context, checksumURL, proxyPre
 }
 
 func (m *Manager) downloadWithProgress(ctx context.Context, dlURL, proxyPrefix, dstPath string, expectedSize int64) (string, error) {
-	urls := make([]string, 0, 2)
-	if proxyPrefix != "" {
-		urls = append(urls, ApplyProxy(dlURL, proxyPrefix))
-	}
-	urls = append(urls, dlURL)
+	cands := buildCandidateSources(dlURL, proxyPrefix, true)
+	client := m.downloadHTTPClient()
 
 	var lastErr error
-	for _, u := range urls {
+	for _, cand := range cands {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		u := cand.URL
+		m.mu.Lock()
+		m.status.ActiveSource = cand.Label
+		m.status.DownloadSpeed = 0
+		m.status.Message = fmt.Sprintf("正在通过 %s 下载...", cand.Label)
+		m.mu.Unlock()
+
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			lastErr = err
@@ -1113,14 +1464,17 @@ func (m *Manager) downloadWithProgress(ctx context.Context, dlURL, proxyPrefix, 
 		}
 		req.Header.Set("User-Agent", "SpaceMap-Updater/"+m.cfg.Version)
 
-		resp, err := m.httpClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
-			lastErr = err
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return "", context.Canceled
+			}
+			lastErr = fmt.Errorf("%s: %w", cand.Label, err)
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			_ = resp.Body.Close()
-			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+			lastErr = fmt.Errorf("%s: HTTP %d", cand.Label, resp.StatusCode)
 			continue
 		}
 
@@ -1132,6 +1486,7 @@ func (m *Manager) downloadWithProgress(ctx context.Context, dlURL, proxyPrefix, 
 		m.status.TotalBytes = total
 		m.status.Downloaded = 0
 		m.status.ProgressPct = 0
+		m.status.DownloadSpeed = 0
 		m.mu.Unlock()
 
 		f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
@@ -1143,6 +1498,7 @@ func (m *Manager) downloadWithProgress(ctx context.Context, dlURL, proxyPrefix, 
 		hasher := sha256.New()
 		buf := make([]byte, 32*1024)
 		var written int64
+		dlStart := time.Now()
 		var lastReport time.Time
 		limitedReader := io.LimitReader(resp.Body, maxBinarySizeBytes+1)
 
@@ -1176,9 +1532,15 @@ func (m *Manager) downloadWithProgress(ctx context.Context, dlURL, proxyPrefix, 
 							pct = 99
 						}
 					}
+					elapsed := now.Sub(dlStart).Seconds()
+					var speed int64
+					if elapsed > 0.05 {
+						speed = int64(float64(written) / elapsed)
+					}
 					m.mu.Lock()
 					m.status.Downloaded = written
 					m.status.ProgressPct = pct
+					m.status.DownloadSpeed = speed
 					m.mu.Unlock()
 				}
 			}
@@ -1194,12 +1556,15 @@ func (m *Manager) downloadWithProgress(ctx context.Context, dlURL, proxyPrefix, 
 
 		if copyErr != nil {
 			_ = os.Remove(dstPath)
-			lastErr = copyErr
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return "", context.Canceled
+			}
+			lastErr = fmt.Errorf("%s: %w", cand.Label, copyErr)
 			continue
 		}
 		if written == 0 {
 			_ = os.Remove(dstPath)
-			lastErr = errors.New("下载文件为空")
+			lastErr = fmt.Errorf("%s: 下载文件为空", cand.Label)
 			continue
 		}
 
@@ -1207,6 +1572,7 @@ func (m *Manager) downloadWithProgress(ctx context.Context, dlURL, proxyPrefix, 
 		m.status.Downloaded = written
 		m.status.TotalBytes = written
 		m.status.ProgressPct = 100
+		m.status.DownloadSpeed = 0
 		m.mu.Unlock()
 
 		return hex.EncodeToString(hasher.Sum(nil)), nil

@@ -85,6 +85,8 @@ func New(cfg *config.Config, database *db.DB, authMgr *auth.Manager, scanMgr *sc
 	mux.HandleFunc("POST /api/update/config", s.handleUpdateConfig)
 	mux.HandleFunc("POST /api/update/check", s.handleUpdateCheck)
 	mux.HandleFunc("POST /api/update/apply", s.handleUpdateApply)
+	mux.HandleFunc("POST /api/update/cancel", s.handleUpdateCancel)
+	mux.HandleFunc("POST /api/update/test-proxies", s.handleUpdateTestProxies)
 	mux.HandleFunc("POST /api/update/download-package", s.handleUpdateDownloadPackage)
 
 	// 内嵌静态资源服务（为 HTML/JS/CSS 添加协商缓存头，防止客户端升级后沿用旧脚本）

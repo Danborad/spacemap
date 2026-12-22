@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"spacemap/internal/config"
 	"spacemap/internal/db"
@@ -390,5 +391,142 @@ func TestUGOSDownloadPackageWithSHA256(t *testing.T) {
 	finalSt := mgr.GetStatus()
 	if finalSt.State != "downloaded" || finalSt.DownloadedPackagePath != expectedPath {
 		t.Fatalf("unexpected final status: %+v", finalSt)
+	}
+}
+
+func TestProxyPresetsCancelAndSpeedTest(t *testing.T) {
+	// 1. 验证预设列表与候选地址生成策略
+	presets := DefaultProxyPresets()
+	if len(presets) < 5 {
+		t.Fatalf("expected at least 5 proxy presets, got %d", len(presets))
+	}
+	if ApplyProxy("https://github.com/a/b", "auto") != "https://github.com/a/b" {
+		t.Fatalf("expected ApplyProxy to leave URL untouched for 'auto'")
+	}
+	autoCands := buildCandidateSources("https://github.com/Danborad/spacemap/releases/download/v2.5.1/spacemap-linux-amd64", "auto", true)
+	if len(autoCands) < 5 || autoCands[len(autoCands)-1].Label != "GitHub 直连" {
+		t.Fatalf("expected auto candidates with direct fallback, got %+v", autoCands)
+	}
+	localCands := buildCandidateSources("http://127.0.0.1:8080/bin", "auto", true)
+	if len(localCands) != 1 || localCands[0].URL != "http://127.0.0.1:8080/bin" {
+		t.Fatalf("expected loopback URL not proxied in auto mode, got %+v", localCands)
+	}
+	apiCands := buildCandidateSources("https://api.github.com/repos/Danborad/spacemap/releases/latest", "https://hk.gh-proxy.org/", false)
+	if len(apiCands) != 1 || apiCands[0].URL != "https://api.github.com/repos/Danborad/spacemap/releases/latest" {
+		t.Fatalf("expected builtin download-only proxy skipped for api.github.com, got %+v", apiCands)
+	}
+
+	// 2. 验证 CancelDownload() 可中止进行中的下载并将状态恢复为 available
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	execPath := filepath.Join(binDir, "spacemap")
+	if err := os.WriteFile(execPath, makeFakeELF(runtime.GOARCH, "OLD"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	dlStarted := make(chan struct{}, 1)
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest.json":
+			rel := map[string]any{
+				"tag_name": "v9.9.9",
+				"assets": []map[string]any{
+					{
+						"name":                 "spacemap-linux-" + runtime.GOARCH,
+						"browser_download_url": "http://" + r.Host + "/download/bin",
+						"size":                 10 * 1024 * 1024,
+					},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(rel)
+		case "/download/bin":
+			w.Header().Set("Content-Length", "10485760")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte{0x7f, 'E', 'L', 'F'})
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case dlStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(10 * time.Second):
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer slowSrv.Close()
+
+	database, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	cfg := &config.Config{DataDir: dataDir, Platform: config.PlatformFnOS, Version: "2.5.0"}
+	mgr := New(cfg, database, nil, nil)
+	mgr.execPathOverride = execPath
+	if _, err := mgr.SaveConfig(UpdateConfig{Repo: slowSrv.URL + "/manifest.json", AutoCheck: false}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.StartApply(); err != nil {
+		t.Fatalf("StartApply failed: %v", err)
+	}
+	select {
+	case <-dlStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("download did not start in time")
+	}
+	if !mgr.CancelDownload() {
+		t.Fatal("expected CancelDownload to return true while downloading")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	var st UpdateStatus
+	for time.Now().Before(deadline) {
+		st = mgr.GetStatus()
+		if st.State != "downloading" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if st.State != "available" {
+		t.Fatalf("expected state 'available' after CancelDownload, got %+v", st)
+	}
+
+	// 3. 验证 TestProxies() 能正确并发测速并返回结果与最快地址
+	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer webSrv.Close()
+
+	mgr2 := New(cfg, database, nil, nil)
+	mgr2.githubWebBase = webSrv.URL
+	if _, err := mgr2.SaveConfig(UpdateConfig{Repo: "Danborad/spacemap", ProxyPrefix: webSrv.URL + "/", AutoCheck: false}); err != nil {
+		t.Fatal(err)
+	}
+	results, _ := mgr2.TestProxies(context.Background())
+	if len(results) < 5 {
+		t.Fatalf("expected proxy test results, got %d", len(results))
+	}
+	foundDirectOK := false
+	for _, r := range results {
+		if r.URL == "" && r.OK {
+			foundDirectOK = true
+		}
+	}
+	if !foundDirectOK {
+		t.Fatalf("expected direct mock probe OK in TestProxies results: %+v", results)
 	}
 }

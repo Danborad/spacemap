@@ -915,6 +915,8 @@ button, input, select { font: inherit; color: inherit; }
 .update-progress-wrap { margin-top: 12px; }
 .update-progress-track { height: 7px; border-radius: 999px; background: var(--track); overflow: hidden; }
 .update-progress-fill { height: 100%; border-radius: 999px; background: var(--neon); transition: width 0.2s ease; }
+.proxy-select-row { display: flex; align-items: center; gap: 8px; }
+.proxy-select-row .select-input { flex: 1; min-width: 0; }
 
 /* 手机端底部固定毛玻璃导航 */
 .mobile-tabbar {

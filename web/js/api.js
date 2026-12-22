@@ -122,6 +122,8 @@ window.SpaceAPI = (function() {
         }),
         checkUpdate: () => request('/api/update/check', { method: 'POST', body: '{}' }),
         applyUpdate: () => request('/api/update/apply', { method: 'POST', body: '{}' }),
+        cancelUpdate: () => request('/api/update/cancel', { method: 'POST', body: '{}' }),
+        testUpdateProxies: () => request('/api/update/test-proxies', { method: 'POST', body: '{}' }),
         downloadUpdatePackage: (targetDir = '') => request('/api/update/download-package', {
             method: 'POST',
             body: JSON.stringify({ targetDir })

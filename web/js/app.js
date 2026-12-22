@@ -1634,6 +1634,70 @@
     }
 
     let updatePollTimer = null;
+    const FALLBACK_PROXY_PRESETS = [
+        { id: 'auto', label: '自动加速（推荐 · 依次尝试可用节点并回退直连）', url: 'auto' },
+        { id: 'direct', label: '直连 GitHub（不使用代理）', url: '' },
+        { id: 'hk_gh_proxy_org', label: 'HK gh-proxy.org（香港节点）', url: 'https://hk.gh-proxy.org/' },
+        { id: 'gh_proxy_org', label: 'gh-proxy.org（主节点）', url: 'https://gh-proxy.org/' },
+        { id: 'cdn_gh_proxy_org', label: 'CDN gh-proxy.org（CDN 节点）', url: 'https://cdn.gh-proxy.org/' },
+        { id: 'hk_gh_proxy_com', label: 'HK gh-proxy.com（香港备用）', url: 'https://hk.gh-proxy.com/' },
+        { id: 'gh_proxy_com', label: 'gh-proxy.com（备用节点）', url: 'https://gh-proxy.com/' },
+        { id: 'tvv_tw', label: 'tvv.tw（公益节点）', url: 'https://tvv.tw/' },
+        { id: 'gh_ddlc_top', label: 'gh.ddlc.top（公益节点）', url: 'https://gh.ddlc.top/' },
+        { id: 'ghfile_geekertao', label: 'ghfile.geekertao.top（公益节点）', url: 'https://ghfile.geekertao.top/' }
+    ];
+    let updateProxyPresets = FALLBACK_PROXY_PRESETS.slice();
+    const proxyLatencyMap = new Map();
+
+    function normalizeProxyValue(val) {
+        const raw = String(val || '').trim();
+        if (!raw || raw.toLowerCase() === 'auto') return raw.toLowerCase();
+        let next = raw;
+        if (!/^https?:\/\//i.test(next)) next = 'https://' + next;
+        if (!next.endsWith('/')) next += '/';
+        return next;
+    }
+
+    function renderProxyPresetSelect(currentProxy) {
+        const selectEl = document.getElementById('updProxyPresetSelect');
+        const customWrap = document.getElementById('updCustomProxyWrap');
+        const proxyInput = document.getElementById('updProxyInput');
+        if (!selectEl) return;
+
+        const normCur = normalizeProxyValue(currentProxy);
+        let matchedVal = null;
+        const options = updateProxyPresets.map(p => {
+            const lat = proxyLatencyMap.get(p.url);
+            let suffix = '';
+            if (lat) {
+                suffix = lat.ok ? ` · ${lat.latencyMs}ms` : ' · 超时';
+            }
+            if (matchedVal === null && normalizeProxyValue(p.url) === normCur) {
+                matchedVal = p.url;
+            }
+            return `<option value="${U.escapeHtml(p.url)}">${U.escapeHtml(p.label + suffix)}</option>`;
+        });
+        options.push('<option value="__custom__">自定义代理地址...</option>');
+        selectEl.innerHTML = options.join('');
+
+        if (matchedVal !== null) {
+            selectEl.value = matchedVal;
+            if (customWrap) customWrap.classList.add('hidden');
+            if (proxyInput) proxyInput.value = matchedVal;
+        } else {
+            selectEl.value = '__custom__';
+            if (customWrap) customWrap.classList.remove('hidden');
+            if (proxyInput) proxyInput.value = currentProxy || '';
+        }
+    }
+
+    function getSelectedProxyPrefix() {
+        const selectEl = document.getElementById('updProxyPresetSelect');
+        const proxyInput = document.getElementById('updProxyInput');
+        if (!selectEl) return (proxyInput?.value || '').trim();
+        if (selectEl.value === '__custom__') return (proxyInput?.value || '').trim();
+        return selectEl.value;
+    }
 
     async function loadUpdateStatus(syncForm = true) {
         const res = await API.getUpdateStatus();
@@ -1645,14 +1709,18 @@
         if (!res) return;
         const cfg = res.config || {};
         const st = res.status || {};
+        if (Array.isArray(res.proxyPresets) && res.proxyPresets.length) {
+            updateProxyPresets = res.proxyPresets;
+        }
 
         if (syncForm) {
             const autoEl = document.getElementById('updAutoCheck');
             const repoEl = document.getElementById('updRepoInput');
-            const proxyEl = document.getElementById('updProxyInput');
             if (autoEl) autoEl.checked = cfg.autoCheck !== false;
             if (repoEl) repoEl.value = cfg.repo || 'Danborad/spacemap';
-            if (proxyEl) proxyEl.value = cfg.proxyPrefix || '';
+            renderProxyPresetSelect(cfg.proxyPrefix || '');
+        } else if (document.getElementById('updProxyPresetSelect') && !document.getElementById('updProxyPresetSelect').options.length) {
+            renderProxyPresetSelect(cfg.proxyPrefix || '');
         }
 
         const badge = document.getElementById('updateStateBadge');
@@ -1666,6 +1734,7 @@
         const progBar = document.getElementById('updateProgressBar');
         const progText = document.getElementById('updateProgressText');
         const applyBtn = document.getElementById('applyUpdateBtn');
+        const cancelBtn = document.getElementById('cancelUpdateBtn');
         const checkBtn = document.getElementById('checkUpdateBtn');
         const linkBtn = document.getElementById('releaseLinkBtn');
         const ugosDirWrap = document.getElementById('ugosDownloadDirWrap');
@@ -1733,6 +1802,13 @@
 
         const inProgress = st.state === 'downloading' || st.state === 'verifying' || st.state === 'restarting';
         checkBtn.disabled = inProgress || st.state === 'checking';
+        if (cancelBtn) {
+            cancelBtn.classList.toggle('hidden', st.state !== 'downloading');
+            if (st.state !== 'downloading') {
+                cancelBtn.disabled = false;
+                cancelBtn.textContent = '取消下载';
+            }
+        }
 
         if (inProgress) {
             progWrap.classList.remove('hidden');
@@ -1740,7 +1816,8 @@
             const dlInfo = st.totalBytes > 0
                 ? `${U.formatBytes(st.downloaded || 0)} / ${U.formatBytes(st.totalBytes)} (${st.progressPct || 0}%)`
                 : `${U.formatBytes(st.downloaded || 0)}`;
-            progText.textContent = `${st.message || stText} · ${dlInfo}`;
+            const speedInfo = st.downloadSpeed > 0 ? ` · ${U.formatBytes(st.downloadSpeed)}/s` : '';
+            progText.textContent = `${st.message || stText} · ${dlInfo}${speedInfo}`;
         } else {
             progWrap.classList.add('hidden');
         }
@@ -1904,6 +1981,9 @@
                     clearInterval(updatePollTimer);
                     updatePollTimer = null;
                     U.toast(`安装包已就绪：${st.downloadedPackagePath || st.packageAssetName}`, 'ok');
+                } else if (st.state === 'available' || st.state === 'idle') {
+                    clearInterval(updatePollTimer);
+                    updatePollTimer = null;
                 } else if (st.state === 'error') {
                     clearInterval(updatePollTimer);
                     updatePollTimer = null;
@@ -1943,6 +2023,9 @@
                 const st = res.status || {};
                 if (st.state === 'restarting') {
                     sawRestarting = true;
+                } else if (st.state === 'available' || st.state === 'idle') {
+                    clearInterval(updatePollTimer);
+                    updatePollTimer = null;
                 } else if (st.state === 'error') {
                     clearInterval(updatePollTimer);
                     updatePollTimer = null;
@@ -2410,15 +2493,103 @@
         document.getElementById('appVersionBadge').onclick = () => switchView('settings');
         document.getElementById('checkUpdateBtn').onclick = () => triggerCheckUpdate();
         document.getElementById('applyUpdateBtn').onclick = () => triggerApplyUpdate();
+        document.getElementById('cancelUpdateBtn').onclick = async () => {
+            const btn = document.getElementById('cancelUpdateBtn');
+            btn.disabled = true;
+            btn.textContent = '正在取消...';
+            try {
+                const res = await API.cancelUpdate();
+                if (updatePollTimer) {
+                    clearInterval(updatePollTimer);
+                    updatePollTimer = null;
+                }
+                renderUpdatePanel({ status: res.status }, false);
+                U.toast('已取消下载，可切换加速代理后重试', 'info');
+            } catch (err) {
+                btn.disabled = false;
+                btn.textContent = '取消下载';
+                U.toast('取消下载失败: ' + err.message, 'error');
+            }
+        };
+        document.getElementById('updProxyPresetSelect').onchange = async (e) => {
+            const val = e.target.value;
+            const customWrap = document.getElementById('updCustomProxyWrap');
+            const proxyInput = document.getElementById('updProxyInput');
+            if (val === '__custom__') {
+                customWrap?.classList.remove('hidden');
+                proxyInput?.focus();
+                return;
+            }
+            customWrap?.classList.add('hidden');
+            if (proxyInput) proxyInput.value = val;
+            try {
+                const res = await API.saveUpdateConfig({
+                    autoCheck: document.getElementById('updAutoCheck').checked,
+                    repo: document.getElementById('updRepoInput').value.trim(),
+                    proxyPrefix: val
+                });
+                renderUpdatePanel(res, true);
+                const picked = updateProxyPresets.find(p => p.url === val);
+                U.toast(`已切换加速代理：${picked ? picked.label : (val || '直连')}`, 'ok');
+            } catch (err) {
+                U.toast('切换代理失败: ' + err.message, 'error');
+            }
+        };
+        document.getElementById('testUpdateProxyBtn').onclick = async () => {
+            const btn = document.getElementById('testUpdateProxyBtn');
+            const hint = document.getElementById('updProxyTestHint');
+            btn.disabled = true;
+            btn.textContent = '测速中...';
+            if (hint) {
+                hint.classList.remove('hidden');
+                hint.textContent = '正在从当前 NAS 并发探测各公开节点延迟...';
+            }
+            try {
+                const data = await API.testUpdateProxies();
+                if (Array.isArray(data.proxyPresets) && data.proxyPresets.length) {
+                    updateProxyPresets = data.proxyPresets;
+                }
+                const results = data.results || [];
+                proxyLatencyMap.clear();
+                results.forEach(r => {
+                    proxyLatencyMap.set(r.url, { ok: !!r.ok, latencyMs: r.latencyMs || 0 });
+                });
+                const okCount = results.filter(r => r.ok).length;
+                const fastestUrl = data.fastestUrl || '';
+                const best = results.find(r => r.url === fastestUrl && r.ok) || results.find(r => r.ok);
+                if (best) {
+                    const saveRes = await API.saveUpdateConfig({
+                        autoCheck: document.getElementById('updAutoCheck').checked,
+                        repo: document.getElementById('updRepoInput').value.trim(),
+                        proxyPrefix: fastestUrl
+                    });
+                    renderUpdatePanel(saveRes, true);
+                    if (hint) {
+                        hint.textContent = `测速完成（${okCount}/${results.length} 可用），已自动切换最快节点：${best.label} (${best.latencyMs}ms)`;
+                    }
+                    U.toast(`已自动切换最快节点：${best.label} (${best.latencyMs}ms)`, 'ok');
+                } else {
+                    renderProxyPresetSelect(getSelectedProxyPrefix());
+                    if (hint) hint.textContent = `测速完成：${results.length} 个节点均暂不可达，请稍后重试或输入自定义代理。`;
+                    U.toast('所有预设节点暂不可达，请稍后重试', 'error');
+                }
+            } catch (err) {
+                if (hint) hint.textContent = '测速失败: ' + err.message;
+                U.toast('测速失败: ' + err.message, 'error');
+            } finally {
+                btn.disabled = false;
+                btn.textContent = '测速优选';
+            }
+        };
         document.getElementById('updateConfigForm').onsubmit = async (e) => {
             e.preventDefault();
             try {
                 const res = await API.saveUpdateConfig({
                     autoCheck: document.getElementById('updAutoCheck').checked,
                     repo: document.getElementById('updRepoInput').value.trim(),
-                    proxyPrefix: document.getElementById('updProxyInput').value.trim()
+                    proxyPrefix: getSelectedProxyPrefix()
                 });
-                renderUpdatePanel(res);
+                renderUpdatePanel(res, true);
                 U.toast('更新设置已保存', 'ok');
             } catch (err) {
                 U.toast('保存更新设置失败: ' + err.message, 'error');

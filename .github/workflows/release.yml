@@ -24,10 +24,34 @@ jobs:
       - name: Run unit tests
         run: go test -v ./...
 
+      - name: Check if release assets already uploaded
+        id: check_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ -n "${GITHUB_REF_NAME}" ]; then
+            COUNT="$(gh release view "${GITHUB_REF_NAME}" --json assets --jq '.assets | length' 2>/dev/null || echo 0)"
+            echo "Existing assets for ${GITHUB_REF_NAME}: ${COUNT}"
+            if [ "${COUNT}" -ge 9 ]; then
+              echo "skip_build=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "skip_build=false" >> "$GITHUB_OUTPUT"
+
+      - name: Cache ugcli binary
+        if: steps.check_release.outputs.skip_build != 'true'
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ugcli-cache
+          key: ugcli-v1.1.0.25-${{ runner.os }}
+
       - name: Build all platform packages
+        if: steps.check_release.outputs.skip_build != 'true'
         run: ./scripts/build-all.sh
 
       - name: Create GitHub Release
+        if: steps.check_release.outputs.skip_build != 'true'
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true

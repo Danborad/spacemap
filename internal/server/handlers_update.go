@@ -12,8 +12,9 @@ import (
 
 func (s *Server) handleUpdateStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSONOk(w, map[string]any{
-		"config": s.upd.GetConfig(),
-		"status": s.upd.GetStatus(),
+		"config":       s.upd.GetConfig(),
+		"status":       s.upd.GetStatus(),
+		"proxyPresets": updater.DefaultProxyPresets(),
 	})
 }
 
@@ -29,8 +30,9 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSONOk(w, map[string]any{
-		"config": saved,
-		"status": s.upd.GetStatus(),
+		"config":       saved,
+		"status":       s.upd.GetStatus(),
+		"proxyPresets": updater.DefaultProxyPresets(),
 	})
 }
 
@@ -43,8 +45,9 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSONOk(w, map[string]any{
-		"config": s.upd.GetConfig(),
-		"status": st,
+		"config":       s.upd.GetConfig(),
+		"status":       st,
+		"proxyPresets": updater.DefaultProxyPresets(),
 	})
 }
 
@@ -56,6 +59,25 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	writeJSONOk(w, map[string]any{
 		"started": true,
 		"status":  s.upd.GetStatus(),
+	})
+}
+
+func (s *Server) handleUpdateCancel(w http.ResponseWriter, r *http.Request) {
+	cancelled := s.upd.CancelDownload()
+	writeJSONOk(w, map[string]any{
+		"cancelled": cancelled,
+		"status":    s.upd.GetStatus(),
+	})
+}
+
+func (s *Server) handleUpdateTestProxies(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	results, fastest := s.upd.TestProxies(ctx)
+	writeJSONOk(w, map[string]any{
+		"results":      results,
+		"fastestUrl":   fastest,
+		"proxyPresets": updater.DefaultProxyPresets(),
 	})
 }
 

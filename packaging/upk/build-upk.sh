@@ -24,7 +24,7 @@ else
     mkdir -p "${UGCLI_CACHE_DIR}"
     if [ ! -s "${UGCLI_BIN}" ]; then
         echo "==> 下载绿联官方 ugcli 打包工具..."
-        curl -fL --retry 3 --connect-timeout 15 -o "${UGCLI_BIN}.tmp" "${UGCLI_URL}"
+        curl -fL --retry 3 --retry-delay 2 --connect-timeout 30 --max-time 120 -o "${UGCLI_BIN}.tmp" "${UGCLI_URL}"
         if [ ! -s "${UGCLI_BIN}.tmp" ]; then
             echo "错误: 下载 ugcli 失败或文件为空" >&2
             rm -f "${UGCLI_BIN}.tmp"
