@@ -77,6 +77,10 @@ func (s *Server) handleDeleteFiles(w http.ResponseWriter, r *http.Request) {
 		deleted = append(deleted, resolved)
 	}
 
+	if len(deleted) > 0 && s.dupMgr != nil {
+		s.dupMgr.ClearReport()
+	}
+
 	if deleted == nil {
 		deleted = []string{}
 	}

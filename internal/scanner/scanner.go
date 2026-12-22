@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,22 +17,31 @@ import (
 	"spacemap/internal/db"
 )
 
-const batchFlushSize = 2000
+const (
+	batchFlushSize  = 2000
+	maxSkipSamples  = 8
+	maxSkipLogLines = 20
+)
 
 // ProgressSnapshot 描述当前正在运行的扫描进度，用于状态查询与 SSE 推送。
 type ProgressSnapshot struct {
-	Running        bool   `json:"running"`
-	ScanID         int64  `json:"scanId"`
-	RootPath       string `json:"rootPath"`
-	CurrentPath    string `json:"currentPath"`
-	ScannedFiles   int64  `json:"scannedFiles"`
-	ScannedFolders int64  `json:"scannedFolders"`
-	ScannedSize    int64  `json:"scannedSize"`
-	UniqueSize     int64  `json:"uniqueSize"`
-	HardlinkSaved  int64  `json:"hardlinkSaved"`
-	ElapsedMs      int64  `json:"elapsedMs"`
-	Status         string `json:"status"`
-	Message        string `json:"message,omitempty"`
+	Running         bool   `json:"running"`
+	ScanID          int64  `json:"scanId"`
+	RootPath        string `json:"rootPath"`
+	CurrentPath     string `json:"currentPath"`
+	ScannedFiles    int64  `json:"scannedFiles"`
+	ScannedFolders  int64  `json:"scannedFolders"`
+	ScannedSize     int64  `json:"scannedSize"`
+	UniqueSize      int64  `json:"uniqueSize"`
+	HardlinkSaved   int64  `json:"hardlinkSaved"`
+	SkippedDirs     int64  `json:"skippedDirs,omitempty"`
+	PermDeniedDirs  int64  `json:"permDeniedDirs,omitempty"`
+	SkippedSymlinks int64         `json:"skippedSymlinks,omitempty"`
+	LargestFileSize int64         `json:"largestFileSize,omitempty"`
+	TypeStats       []db.TypeStat `json:"typeStats,omitempty"`
+	ElapsedMs       int64         `json:"elapsedMs"`
+	Status          string `json:"status"`
+	Message         string `json:"message,omitempty"`
 }
 
 // Manager 管理文件扫描生命周期、硬链接去重及 SSE 实时进度订阅。
@@ -197,20 +208,88 @@ func (m *Manager) Cancel(keepPartial bool) bool {
 }
 
 type scanAccumulator struct {
-	scanID        int64
-	rootPath      string
-	maxDepth      int
-	startedAt     time.Time
-	seenInodes    map[string]struct{}
-	folderBuf     []db.FolderItem
-	fileBuf       []db.FileItem
-	totalSize     int64
-	uniqueSize    int64
-	hardlinkSaved int64
-	totalFiles    int64
-	totalFolders  int64
-	currentPath   string
-	lastBroadcast time.Time
+	scanID          int64
+	rootPath        string
+	maxDepth        int
+	startedAt       time.Time
+	seenInodes      map[string]struct{}
+	folderBuf       []db.FolderItem
+	fileBuf         []db.FileItem
+	totalSize       int64
+	uniqueSize      int64
+	hardlinkSaved   int64
+	totalFiles      int64
+	totalFolders    int64
+	skippedDirs     int64
+	permDeniedDirs  int64
+	skippedSymlinks int64
+	skippedFiles    int64
+	skipLogCount    int
+	skippedSamples  []string
+	largestFileSize int64
+	typeSizes       map[string]int64
+	typeCounts      map[string]int64
+	currentPath     string
+	lastBroadcast   time.Time
+}
+
+func (a *scanAccumulator) buildTypeStats() []db.TypeStat {
+	if len(a.typeSizes) == 0 && len(a.typeCounts) == 0 {
+		return nil
+	}
+	stats := make([]db.TypeStat, 0, len(a.typeCounts))
+	for typ, cnt := range a.typeCounts {
+		sz := a.typeSizes[typ]
+		if sz > 0 || cnt > 0 {
+			stats = append(stats, db.TypeStat{
+				Type:  typ,
+				Count: cnt,
+				Size:  sz,
+			})
+		}
+	}
+	sort.Slice(stats, func(i, j int) bool {
+		if stats[i].Size != stats[j].Size {
+			return stats[i].Size > stats[j].Size
+		}
+		return stats[i].Type < stats[j].Type
+	})
+	return stats
+}
+
+func (a *scanAccumulator) addSkipSample(msg string) {
+	if msg != "" && len(a.skippedSamples) < maxSkipSamples {
+		a.skippedSamples = append(a.skippedSamples, msg)
+	}
+}
+
+func (a *scanAccumulator) buildSkipSummary() string {
+	if a.skippedDirs == 0 && a.skippedSymlinks == 0 && a.skippedFiles == 0 {
+		return ""
+	}
+	var parts []string
+	if a.permDeniedDirs > 0 {
+		parts = append(parts, fmt.Sprintf("%d 个无权限目录", a.permDeniedDirs))
+	}
+	if otherDirs := a.skippedDirs - a.permDeniedDirs; otherDirs > 0 {
+		parts = append(parts, fmt.Sprintf("%d 个不可读目录", otherDirs))
+	}
+	if a.skippedSymlinks > 0 {
+		parts = append(parts, fmt.Sprintf("%d 个符号链接", a.skippedSymlinks))
+	}
+	if a.skippedFiles > 0 {
+		parts = append(parts, fmt.Sprintf("%d 个不可读文件", a.skippedFiles))
+	}
+	msg := fmt.Sprintf("扫描已结束，但跳过了 %s", strings.Join(parts, "、"))
+	if len(a.skippedSamples) > 0 {
+		msg += fmt.Sprintf("（例如：%s）", strings.Join(a.skippedSamples, "；"))
+	}
+	if a.permDeniedDirs > 0 || a.skippedFiles > 0 {
+		msg += "。若统计容量小于 NAS 文件管理显示值，请在文件管理中打开对应共享文件夹「属性 → 权限」，确认权限设置并勾选“应用到此文件夹、子文件夹及文件”。"
+	} else {
+		msg += "。"
+	}
+	return msg
 }
 
 func (m *Manager) runScan(ctx context.Context, scanID int64, rootPath string, maxDepth int, startedAt time.Time) error {
@@ -229,6 +308,8 @@ func (m *Manager) runScan(ctx context.Context, scanID int64, rootPath string, ma
 		seenInodes:    make(map[string]struct{}),
 		folderBuf:     make([]db.FolderItem, 0, batchFlushSize),
 		fileBuf:       make([]db.FileItem, 0, batchFlushSize),
+		typeSizes:     make(map[string]int64, 8),
+		typeCounts:    make(map[string]int64, 8),
 		currentPath:   rootPath,
 		lastBroadcast: startedAt,
 	}
@@ -248,6 +329,9 @@ func (m *Manager) runScan(ctx context.Context, scanID int64, rootPath string, ma
 		if keepPartial {
 			status = "partial"
 			errMsg = "用户取消扫描（已保留部分快照）"
+			if skipMsg := acc.buildSkipSummary(); skipMsg != "" {
+				errMsg += "；" + skipMsg
+			}
 		} else if errors.Is(scanErr, context.Canceled) {
 			status = "cancelled"
 			errMsg = "用户已取消扫描"
@@ -255,6 +339,8 @@ func (m *Manager) runScan(ctx context.Context, scanID int64, rootPath string, ma
 			status = "failed"
 			errMsg = scanErr.Error()
 		}
+	} else {
+		errMsg = acc.buildSkipSummary()
 	}
 
 	_ = m.database.CompleteScan(
@@ -270,18 +356,23 @@ func (m *Manager) runScan(ctx context.Context, scanID int64, rootPath string, ma
 	)
 
 	m.broadcast(ProgressSnapshot{
-		Running:        false,
-		ScanID:         scanID,
-		RootPath:       rootPath,
-		CurrentPath:    acc.currentPath,
-		ScannedFiles:   acc.totalFiles,
-		ScannedFolders: acc.totalFolders,
-		ScannedSize:    acc.totalSize,
-		UniqueSize:     acc.uniqueSize,
-		HardlinkSaved:  acc.hardlinkSaved,
-		ElapsedMs:      time.Since(startedAt).Milliseconds(),
-		Status:         status,
-		Message:        errMsg,
+		Running:         false,
+		ScanID:          scanID,
+		RootPath:        rootPath,
+		CurrentPath:     acc.currentPath,
+		ScannedFiles:    acc.totalFiles,
+		ScannedFolders:  acc.totalFolders,
+		ScannedSize:     acc.totalSize,
+		UniqueSize:      acc.uniqueSize,
+		HardlinkSaved:   acc.hardlinkSaved,
+		SkippedDirs:     acc.skippedDirs,
+		PermDeniedDirs:  acc.permDeniedDirs,
+		SkippedSymlinks: acc.skippedSymlinks,
+		LargestFileSize: acc.largestFileSize,
+		TypeStats:       acc.buildTypeStats(),
+		ElapsedMs:       time.Since(startedAt).Milliseconds(),
+		Status:          status,
+		Message:         errMsg,
 	})
 	return scanErr
 }
@@ -299,7 +390,17 @@ func (m *Manager) walkDir(ctx context.Context, acc *scanAccumulator, dirPath, pa
 
 	entries, readErr := os.ReadDir(dirPath)
 	if readErr != nil {
-		// 单个目录无权限读取时不中断全局扫描
+		acc.skippedDirs++
+		if errors.Is(readErr, os.ErrPermission) {
+			acc.permDeniedDirs++
+			acc.addSkipSample(fmt.Sprintf("%s (无读取权限)", dirPath))
+		} else {
+			acc.addSkipSample(fmt.Sprintf("%s (%v)", dirPath, readErr))
+		}
+		if acc.skipLogCount < maxSkipLogLines {
+			acc.skipLogCount++
+			log.Printf("跳过无法读取目录 %s: %v", dirPath, readErr)
+		}
 		return 0, 0, nil
 	}
 
@@ -313,15 +414,19 @@ func (m *Manager) walkDir(ctx context.Context, acc *scanAccumulator, dirPath, pa
 			walkErr = ctx.Err()
 			break
 		}
+		name := ent.Name()
+		fullPath := filepath.Join(dirPath, name)
+		typ := ent.Type()
+
 		// 跳过符号链接，防止循环引用与跨目录重复计算
-		if ent.Type()&os.ModeSymlink != 0 {
+		if typ&os.ModeSymlink != 0 {
+			acc.skippedSymlinks++
+			acc.addSkipSample(fmt.Sprintf("%s (软链接已跳过)", fullPath))
 			continue
 		}
 
-		name := ent.Name()
-		fullPath := filepath.Join(dirPath, name)
-
-		if ent.IsDir() {
+		// 若底层文件系统 d_type 明确为目录，直接递归
+		if typ != 0 && ent.IsDir() {
 			directSubFolders++
 			acc.totalFolders++
 			subSize, subFiles, subErr := m.walkDir(ctx, acc, fullPath, dirPath, depth+1)
@@ -334,8 +439,33 @@ func (m *Manager) walkDir(ctx context.Context, acc *scanAccumulator, dirPath, pa
 			continue
 		}
 
+		// 兼容 d_type == DT_UNKNOWN (typ == 0) 或普通文件：统一 Lstat 判断真实类型
 		info, statErr := os.Lstat(fullPath)
-		if statErr != nil || !info.Mode().IsRegular() {
+		if statErr != nil {
+			acc.skippedFiles++
+			if errors.Is(statErr, os.ErrPermission) {
+				acc.addSkipSample(fmt.Sprintf("%s (无读取权限)", fullPath))
+			}
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			acc.skippedSymlinks++
+			acc.addSkipSample(fmt.Sprintf("%s (软链接已跳过)", fullPath))
+			continue
+		}
+		if info.IsDir() {
+			directSubFolders++
+			acc.totalFolders++
+			subSize, subFiles, subErr := m.walkDir(ctx, acc, fullPath, dirPath, depth+1)
+			dirSize += subSize
+			dirFiles += subFiles
+			if subErr != nil {
+				walkErr = subErr
+				break
+			}
+			continue
+		}
+		if !info.Mode().IsRegular() {
 			continue
 		}
 
@@ -364,13 +494,20 @@ func (m *Manager) walkDir(ctx context.Context, acc *scanAccumulator, dirPath, pa
 		dirSize += fileSize
 		dirFiles++
 
+		fileType := ClassifyFile(name)
+		if fileSize > acc.largestFileSize {
+			acc.largestFileSize = fileSize
+		}
+		acc.typeSizes[fileType] += fileSize
+		acc.typeCounts[fileType]++
+
 		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
 		acc.fileBuf = append(acc.fileBuf, db.FileItem{
 			Path:       fullPath,
 			ParentPath: dirPath,
 			Name:       name,
 			Ext:        ext,
-			FileType:   ClassifyFile(name),
+			FileType:   fileType,
 			Size:       fileSize,
 			Mtime:      info.ModTime().Unix(),
 			InodeKey:   inodeKey,
@@ -425,17 +562,22 @@ func (m *Manager) maybeBroadcast(acc *scanAccumulator) {
 	}
 	acc.lastBroadcast = now
 	m.broadcast(ProgressSnapshot{
-		Running:        true,
-		ScanID:         acc.scanID,
-		RootPath:       acc.rootPath,
-		CurrentPath:    acc.currentPath,
-		ScannedFiles:   acc.totalFiles,
-		ScannedFolders: acc.totalFolders,
-		ScannedSize:    acc.totalSize,
-		UniqueSize:     acc.uniqueSize,
-		HardlinkSaved:  acc.hardlinkSaved,
-		ElapsedMs:      now.Sub(acc.startedAt).Milliseconds(),
-		Status:         "running",
+		Running:         true,
+		ScanID:          acc.scanID,
+		RootPath:        acc.rootPath,
+		CurrentPath:     acc.currentPath,
+		ScannedFiles:    acc.totalFiles,
+		ScannedFolders:  acc.totalFolders,
+		ScannedSize:     acc.totalSize,
+		UniqueSize:      acc.uniqueSize,
+		HardlinkSaved:   acc.hardlinkSaved,
+		SkippedDirs:     acc.skippedDirs,
+		PermDeniedDirs:  acc.permDeniedDirs,
+		SkippedSymlinks: acc.skippedSymlinks,
+		LargestFileSize: acc.largestFileSize,
+		TypeStats:       acc.buildTypeStats(),
+		ElapsedMs:       now.Sub(acc.startedAt).Milliseconds(),
+		Status:          "running",
 	})
 }
 

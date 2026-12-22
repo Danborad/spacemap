@@ -342,3 +342,46 @@ func (s *Server) handleScanDuplicates(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSONOk(w, report)
 }
+
+func (s *Server) handleScanDuplicatesStart(w http.ResponseWriter, r *http.Request) {
+	scanID, ok := parsePathID(r.PathValue("id"))
+	if !ok {
+		writeJSONError(w, http.StatusBadRequest, "无效的扫描 ID")
+		return
+	}
+	scan, err := s.database.GetScanByID(scanID)
+	if err != nil || scan == nil {
+		writeJSONError(w, http.StatusNotFound, "扫描记录不存在")
+		return
+	}
+	if !scan.HasDetails {
+		writeJSONError(w, http.StatusBadRequest, "该扫描记录仅包含历史摘要，请重新扫描后查重")
+		return
+	}
+
+	var body struct {
+		MinSize int64 `json:"minSize"`
+	}
+	_ = decodeJSONBody(r, &body)
+	if body.MinSize <= 0 {
+		body.MinSize = 1024 * 1024 // 默认 1MB
+	}
+
+	snap, err := s.dupMgr.StartAsync(scanID, body.MinSize)
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSONOk(w, snap)
+}
+
+func (s *Server) handleDuplicatesStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSONOk(w, s.dupMgr.Status())
+}
+
+func (s *Server) handleDuplicatesCancel(w http.ResponseWriter, r *http.Request) {
+	cancelled := s.dupMgr.Cancel()
+	writeJSONOk(w, map[string]any{
+		"cancelled": cancelled,
+	})
+}

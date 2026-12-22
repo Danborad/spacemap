@@ -24,6 +24,7 @@ type Server struct {
 	database *db.DB
 	authMgr  *auth.Manager
 	scanMgr  *scanner.Manager
+	dupMgr   *scanner.DuplicateManager
 	sched    *scheduler.Service
 	upd      *updater.Manager
 	handler  http.Handler
@@ -36,6 +37,7 @@ func New(cfg *config.Config, database *db.DB, authMgr *auth.Manager, scanMgr *sc
 		database: database,
 		authMgr:  authMgr,
 		scanMgr:  scanMgr,
+		dupMgr:   scanner.NewDuplicateManager(database),
 		sched:    sched,
 		upd:      upd,
 	}
@@ -69,6 +71,9 @@ func New(cfg *config.Config, database *db.DB, authMgr *auth.Manager, scanMgr *sc
 	mux.HandleFunc("GET /api/scans/{id}/files", s.handleScanFiles)
 	mux.HandleFunc("GET /api/scans/{id}/cold-files", s.handleColdFiles)
 	mux.HandleFunc("POST /api/scans/{id}/duplicates", s.handleScanDuplicates)
+	mux.HandleFunc("POST /api/scans/{id}/duplicates/start", s.handleScanDuplicatesStart)
+	mux.HandleFunc("GET /api/duplicates/status", s.handleDuplicatesStatus)
+	mux.HandleFunc("POST /api/duplicates/cancel", s.handleDuplicatesCancel)
 	mux.HandleFunc("GET /api/scans/{id}/export", s.handleScanExport)
 
 	// 文件详情与安全删除
@@ -96,6 +101,14 @@ func New(cfg *config.Config, database *db.DB, authMgr *auth.Manager, scanMgr *sc
 // Handler 返回可直接交给 http.Server 使用的根处理器。
 func (s *Server) Handler() http.Handler {
 	return s.handler
+}
+
+// CancelDuplicateCheck 中止正在运行的重复文件查重任务（用于优雅退出）。
+func (s *Server) CancelDuplicateCheck() bool {
+	if s.dupMgr == nil {
+		return false
+	}
+	return s.dupMgr.Cancel()
 }
 
 func staticCacheMiddleware(next http.Handler) http.Handler {

@@ -5,37 +5,45 @@
 
     const PAGE_META = {
         overview: {
-            title: '空间总览与目录树图',
-            sub: () => state.overviewData && state.overviewData.scan
-                ? `当前快照：${state.overviewData.scan.rootPath} · 更新于 ${U.formatTimeMs(state.overviewData.scan.finishedAt || state.overviewData.scan.startedAt)} · 已自动排除硬链接重复计算`
-                : '选择授权目录后点击「立即扫描」开始分析空间占用、硬链接与重复文件',
+            kicker: 'STORAGE DISTRIBUTE',
+            title: '存储资产分布',
+            sub: () => isScanningSelectedRoot()
+                ? '正在实时统计...'
+                : (state.overviewData && state.overviewData.scan
+                    ? `更新于 ${U.formatTimeMs(state.overviewData.scan.finishedAt || state.overviewData.scan.startedAt)}`
+                    : '点击右侧开始首次扫描'),
             tag: () => ''
         },
         largeFiles: {
-            title: '大文件占用排行',
-            sub: () => '快速定位体积最大的单个文件，支持按关键词、类型、最小体积与修改时间多维筛选',
-            tag: () => state.largeTotal ? `匹配 ${state.largeTotal.toLocaleString()} 个文件` : ''
+            kicker: 'LARGE FILES',
+            title: '大文件',
+            sub: () => '',
+            tag: () => state.largeTotal ? `${state.largeTotal.toLocaleString()} 项` : ''
         },
         duplicates: {
-            title: '重复文件精确清理',
-            sub: () => '采用「大小预筛 → 首尾 64KB → 全量 SHA-256」三级校验，自动跳过硬链接防误删',
+            kicker: 'DUPLICATES',
+            title: '重复文件',
+            sub: () => '',
             tag: () => state.dupReport && state.dupReport.groupCount
-                ? `${state.dupReport.groupCount} 组可释放 ${U.formatBytes(state.dupReport.reclaimableBytes)}`
+                ? `${state.dupReport.groupCount} 组 · 可释放 ${U.formatBytes(state.dupReport.reclaimableBytes)}`
                 : ''
         },
         coldFiles: {
-            title: '沉睡冷数据排查',
-            sub: () => '筛选长期未修改的大体积归档、旧安装包与历史镜像，辅助安全释放冷存储',
-            tag: () => state.coldTotal ? `共 ${state.coldTotal.toLocaleString()} 个沉睡文件` : ''
+            kicker: 'COLD DATA',
+            title: '冷数据',
+            sub: () => '',
+            tag: () => state.coldTotal ? `${state.coldTotal.toLocaleString()} 项` : ''
         },
         history: {
-            title: '存储增长历史趋势',
-            sub: () => '基于 SQLite 轻量化存储，长期记录空间增量变化并支持历史快照回溯',
-            tag: () => state.scansList.length ? `共 ${state.scansList.length} 条记录` : ''
+            kicker: 'HISTORY',
+            title: '历史记录',
+            sub: () => '',
+            tag: () => state.scansList.length ? `${state.scansList.length} 条` : ''
         },
         settings: {
-            title: '扫描目录与任务设置',
-            sub: () => '管理授权扫描路径、后台定时自动扫描计划与访问密码保护',
+            kicker: 'SETTINGS',
+            title: '设置',
+            sub: () => '',
             tag: () => ''
         }
     };
@@ -54,8 +62,8 @@
         scansList: [],
         writable: false,
 
-        // 树图与节点检查器联动状态
-        chartMode: 'treemap',
+        // 柱状图 / 树图与节点检查器联动状态
+        chartMode: 'bar',
         topLimit: 20,
         explorerPath: '',
         explorerChildren: null,
@@ -72,6 +80,9 @@
         // 重复文件
         dupReport: null,
         dupSelected: new Set(),
+        dupPollTimer: null,
+        wasDupScanning: false,
+        dupLiveSnap: null,
 
         // 冷数据
         coldPage: 1,
@@ -82,7 +93,9 @@
         eventSource: null,
         scanPollTimer: null,
         lastSseAt: 0,
-        wasScanning: false
+        wasScanning: false,
+        scanningRootPath: null,
+        liveScanSnap: null
     };
 
     document.addEventListener('DOMContentLoaded', async () => {
@@ -127,10 +140,19 @@
 
     function updatePageHeader() {
         const meta = PAGE_META[state.view] || PAGE_META.overview;
-        document.getElementById('pageHeroTitle').textContent = meta.title;
-        document.getElementById('pageHeroSub').textContent = meta.sub();
-        const tagText = meta.tag();
+        const kickerEl = document.getElementById('pageHeroKicker');
+        const titleEl = document.getElementById('pageHeroTitle');
+        const subEl = document.getElementById('pageHeroSub');
         const tagEl = document.getElementById('pageHeroTag');
+        const titleText = meta.title || '';
+        const subText = meta.sub() || '';
+        const tagText = meta.tag() || '';
+
+        if (kickerEl) kickerEl.textContent = meta.kicker || 'SPACEMAP';
+        titleEl.textContent = titleText;
+        titleEl.classList.toggle('hidden', !titleText);
+        subEl.textContent = subText;
+        subEl.classList.toggle('hidden', !subText);
         tagEl.textContent = tagText;
         tagEl.classList.toggle('hidden', !tagText);
     }
@@ -169,6 +191,7 @@
         await refreshScansAndView();
         loadUpdateStatus(true).catch(() => {});
         syncScanStatusOnce().catch(() => {});
+        syncDuplicateStatusOnce().catch(() => {});
         connectSSE();
     }
 
@@ -190,14 +213,101 @@
                 state.selectedRootPath = authRoots[0].path;
                 localStorage.setItem('spacemap_selected_root', state.selectedRootPath);
             }
-            select.innerHTML = authRoots.map(r =>
-                `<option value="${U.escapeHtml(r.path)}">${U.escapeHtml(r.name)} (${U.escapeHtml(r.path)})</option>`
-            ).join('');
+            const nameCounts = {};
+            authRoots.forEach(r => { nameCounts[r.name] = (nameCounts[r.name] || 0) + 1; });
+            select.innerHTML = authRoots.map(r => {
+                const label = nameCounts[r.name] > 1 ? `${r.name} (${r.path})` : r.name;
+                return `<option value="${U.escapeHtml(r.path)}" title="${U.escapeHtml(r.path)}">${U.escapeHtml(label)}</option>`;
+            }).join('');
             select.value = state.selectedRootPath;
+            select.title = state.selectedRootPath;
         }
         updateWritableBadge();
+        renderRootChipsAndSheet();
         renderSettingsRoots();
         return prevSignature !== nextSignature;
+    }
+
+    async function selectRootPath(nextPath) {
+        if (!nextPath || nextPath === state.selectedRootPath) {
+            const sheet = document.getElementById('volumeSheetModal');
+            if (sheet) sheet.classList.add('hidden');
+            return;
+        }
+        state.selectedRootPath = nextPath;
+        localStorage.setItem('spacemap_selected_root', nextPath);
+        const select = document.getElementById('rootSelect');
+        if (select) select.value = nextPath;
+        updateWritableBadge();
+        renderRootChipsAndSheet();
+        const sheet = document.getElementById('volumeSheetModal');
+        if (sheet) sheet.classList.add('hidden');
+        await refreshScansAndView();
+    }
+
+    function renderRootChipsAndSheet() {
+        const chipsBar = document.getElementById('rootChipsBar');
+        const sheetList = document.getElementById('volumeSheetList');
+        const platEl = document.getElementById('railPlatformLabel');
+        const sumEl = document.getElementById('railRootsSummary');
+        const authRoots = (state.rootsData && state.rootsData.authorized) || [];
+        const writableCount = authRoots.filter(r => r.writable).length;
+
+        if (platEl && state.rootsData) {
+            platEl.textContent = state.rootsData.platformLabel || 'NAS 环境';
+        }
+        if (sumEl) {
+            sumEl.textContent = authRoots.length
+                ? `${authRoots.length} 个存储卷 · ${writableCount} 可读写`
+                : '尚未授权目录';
+        }
+
+        const nameCounts = {};
+        authRoots.forEach(r => { nameCounts[r.name] = (nameCounts[r.name] || 0) + 1; });
+
+        if (chipsBar) {
+            if (!authRoots.length) {
+                chipsBar.innerHTML = `<button class="vol-chip-more" onclick="document.querySelector('[data-view=settings]').click()">+ 前往设置添加扫描目录</button>`;
+            } else {
+                const chips = authRoots.map(r => {
+                    const label = nameCounts[r.name] > 1 ? `${r.name} (${r.path})` : r.name;
+                    const active = r.path === state.selectedRootPath ? 'active' : '';
+                    return `<button class="vol-chip ${active}" data-vol-path="${U.escapeHtml(r.path)}" title="${U.escapeHtml(r.path)}">${U.escapeHtml(label)}</button>`;
+                }).join('');
+                chipsBar.innerHTML = chips + `<button id="openVolSheetBtn" class="vol-chip-more">全部存储卷 ▾</button>`;
+
+                chipsBar.querySelectorAll('[data-vol-path]').forEach(btn => {
+                    btn.onclick = () => selectRootPath(btn.dataset.volPath);
+                });
+                const moreBtn = document.getElementById('openVolSheetBtn');
+                if (moreBtn) {
+                    moreBtn.onclick = () => document.getElementById('volumeSheetModal')?.classList.remove('hidden');
+                }
+            }
+        }
+
+        if (sheetList) {
+            if (!authRoots.length) {
+                sheetList.innerHTML = '<div style="padding:20px;text-align:center;color:var(--ink-muted);font-size:13px;">暂无已授权存储卷</div>';
+            } else {
+                sheetList.innerHTML = authRoots.map(r => {
+                    const active = r.path === state.selectedRootPath;
+                    const dotCls = r.writable ? 'ok' : 'warn';
+                    const permTxt = r.writable ? '可读写' : '只读';
+                    return `
+                        <button class="sheet-item ${active ? 'active' : ''}" data-sheet-path="${U.escapeHtml(r.path)}">
+                            <div style="min-width:0;flex:1;">
+                                <div class="si-name"><span class="rw-dot ${dotCls}"></span><span>${U.escapeHtml(r.name)}</span></div>
+                                <div class="si-path">${U.escapeHtml(r.path)} · ${permTxt}</div>
+                            </div>
+                            <span class="si-check">${active ? '✓' : ''}</span>
+                        </button>`;
+                }).join('');
+                sheetList.querySelectorAll('[data-sheet-path]').forEach(btn => {
+                    btn.onclick = () => selectRootPath(btn.dataset.sheetPath);
+                });
+            }
+        }
     }
 
     let lastFocusSyncAt = 0;
@@ -221,12 +331,15 @@
     function updateWritableBadge() {
         const badge = document.getElementById('rwStatusBadge');
         const dot = document.getElementById('rwDot');
+        const select = document.getElementById('rootSelect');
         const roots = (state.rootsData && state.rootsData.authorized) || [];
         const current = roots.find(r => r.path === state.selectedRootPath);
+        if (select) select.title = state.selectedRootPath || '';
         if (!current) {
             badge.textContent = '未选择';
             badge.className = 'rw-pill';
             dot.className = 'rw-dot';
+            dot.title = '未选择目录';
             state.writable = false;
             return;
         }
@@ -235,10 +348,12 @@
             badge.textContent = '读写';
             badge.className = 'rw-pill ok';
             dot.className = 'rw-dot ok';
+            dot.title = `${current.path}（可读写）`;
         } else {
             badge.textContent = '只读';
             badge.className = 'rw-pill warn';
             dot.className = 'rw-dot warn';
+            dot.title = `${current.path}（只读）`;
         }
     }
 
@@ -275,6 +390,35 @@
         await loadScanSnapshot(latestWithDetails.id);
     }
 
+    function isScanningSelectedRoot() {
+        return Boolean(
+            state.wasScanning &&
+            state.liveScanSnap &&
+            state.liveScanSnap.running &&
+            state.selectedRootPath &&
+            state.liveScanSnap.rootPath === state.selectedRootPath
+        );
+    }
+
+    function updateScanWarningBanner() {
+        const warnBanner = document.getElementById('scanWarningBanner');
+        const warnText = document.getElementById('scanWarningText');
+        if (!warnBanner || !warnText) return;
+        const scan = state.overviewData && state.overviewData.scan;
+        const isScanningCurrent = isScanningSelectedRoot() || (
+            state.wasScanning &&
+            (!state.scanningRootPath || (scan && scan.rootPath === state.scanningRootPath) || state.scanningRootPath === state.selectedRootPath)
+        );
+        const msg = scan && scan.errorMsg ? String(scan.errorMsg).trim() : '';
+        if (!isScanningCurrent && msg && (scan.status === 'completed' || scan.status === 'partial')) {
+            warnText.textContent = msg;
+            warnBanner.classList.remove('hidden');
+        } else {
+            warnText.textContent = '';
+            warnBanner.classList.add('hidden');
+        }
+    }
+
     async function loadScanSnapshot(scanID) {
         const seq = ++state.snapshotSeq;
         state.currentScanId = scanID;
@@ -298,9 +442,13 @@
         document.getElementById('dupSelectKeepNewestBtn').classList.add('hidden');
         document.getElementById('dupSelectKeepOldestBtn').classList.add('hidden');
         document.getElementById('dupBulkDeleteBtn').classList.add('hidden');
-        document.getElementById('navDupCount').classList.add('hidden');
+        if (!state.wasDupScanning) {
+            document.getElementById('navDupCount').classList.add('hidden');
+        }
 
         renderOverviewKPIAndSegments();
+
+        updateScanWarningBanner();
 
         // 直接复用 overview 已返回的顶层目录与直接文件渲染树图，避免重复查根目录 children
         const rootFolders = ov.topFolders || [];
@@ -341,6 +489,10 @@
         const hero = document.getElementById('emptyStateHero');
         const container = document.querySelector('.view-container');
         if (showEmpty) {
+            const warnBanner = document.getElementById('scanWarningBanner');
+            const warnText = document.getElementById('scanWarningText');
+            if (warnBanner) warnBanner.classList.add('hidden');
+            if (warnText) warnText.textContent = '';
             if (desc) document.getElementById('emptyStateDesc').textContent = desc;
             hero.classList.remove('hidden');
             if (state.view === 'settings') {
@@ -355,20 +507,116 @@
         }
     }
 
+    function renderHeroDonut() {
+        const svgHost = document.getElementById('heroDonutSvg');
+        const pctEl = document.getElementById('heroDonutPct');
+        const nameEl = document.getElementById('heroDonutName');
+        if (!svgHost || !pctEl || !nameEl) return;
+
+        let pct = 0;
+        let label = '-';
+
+        if (isScanningSelectedRoot() && state.liveScanSnap) {
+            const stats = (state.liveScanSnap.typeStats || []).filter(s => s.size > 0);
+            const total = stats.reduce((sum, s) => sum + s.size, 0);
+            if (stats.length && total > 0) {
+                pct = (stats[0].size / total) * 100;
+                label = U.typeLabel(stats[0].type);
+            }
+        } else {
+            const ov = state.overviewData;
+            const topFolders = (ov && ov.topFolders) || [];
+            const directFiles = (ov && ov.directFiles) || [];
+            const topItems = [...topFolders, ...directFiles].sort((a, b) => (b.size || 0) - (a.size || 0));
+            const total = topItems.reduce((sum, it) => sum + (it.size || 0), 0);
+            if (topItems.length && total > 0) {
+                pct = ((topItems[0].size || 0) / total) * 100;
+                label = (topItems[0].folderCount !== undefined ? '/' : '') + (topItems[0].name || '-');
+            }
+        }
+
+        const r = 48;
+        const c = 2 * Math.PI * r;
+        const clamped = Math.max(0, Math.min(99.5, pct));
+        const dash = ((c * clamped) / 100).toFixed(1);
+        svgHost.innerHTML = `
+            <svg width="100%" height="100%" viewBox="0 0 120 120" style="transform:rotate(-90deg)">
+                <defs>
+                    <linearGradient id="neonArcLive" x1="0" y1="0" x2="1" y2="1">
+                        <stop offset="0%" stop-color="#c6ff4d"/>
+                        <stop offset="100%" stop-color="#65d400"/>
+                    </linearGradient>
+                </defs>
+                <circle cx="60" cy="60" r="${r}" stroke="var(--surface-pill)" stroke-width="14" fill="none"/>
+                <circle cx="60" cy="60" r="${r}" stroke="url(#neonArcLive)" stroke-width="14" stroke-linecap="round"
+                    stroke-dasharray="${dash} ${c.toFixed(1)}" fill="none"/>
+            </svg>`;
+        pctEl.textContent = pct > 0 ? `${pct.toFixed(1)}%` : '0%';
+        nameEl.textContent = label;
+        nameEl.title = label;
+    }
+
     function renderOverviewKPIAndSegments() {
+        const savedSubEl = document.getElementById('kpiSavedSub');
+        const savedWrapEl = document.getElementById('kpiSavedWrap');
+        const logicalSubEl = document.getElementById('kpiHardlinkSub');
+        const heroVolLabelEl = document.getElementById('heroVolSubLabel');
+        const authRoots = (state.rootsData && state.rootsData.authorized) || [];
+        const curRootObj = authRoots.find(r => r.path === state.selectedRootPath);
+        const curRootName = curRootObj ? curRootObj.name : (state.selectedRootPath || '');
+
+        if (isScanningSelectedRoot()) {
+            const live = state.liveScanSnap;
+            const liveFiles = Number(live.scannedFiles) || 0;
+            const liveFolders = Number(live.scannedFolders) || 0;
+            const liveUnique = Number(live.uniqueSize) || 0;
+            const liveLogical = Number(live.scannedSize) || 0;
+            const liveSaved = Number(live.hardlinkSaved) || 0;
+            const liveLargest = Number(live.largestFileSize) || 0;
+            const liveAvg = liveFiles > 0 ? liveUnique / liveFiles : 0;
+
+            if (heroVolLabelEl) heroVolLabelEl.textContent = curRootName ? `${curRootName} 实时扫描中` : '实时扫描中';
+            document.getElementById('kpiUniqueSize').textContent = U.formatBytes(liveUnique);
+            if (logicalSubEl) {
+                const showLogical = liveLogical !== liveUnique && liveLogical > 0;
+                logicalSubEl.textContent = showLogical ? `逻辑 ${U.formatBytes(liveLogical)}` : '';
+                logicalSubEl.classList.toggle('hidden', !showLogical);
+            }
+            document.getElementById('kpiHardlinkSaved').textContent = U.formatBytes(liveSaved);
+            if (savedWrapEl) savedWrapEl.classList.toggle('hidden', liveSaved <= 0);
+            if (savedSubEl) savedSubEl.textContent = liveSaved > 0 ? '已去重' : '';
+            document.getElementById('kpiTotalFiles').textContent = liveFiles.toLocaleString();
+            document.getElementById('kpiFoldersSub').textContent = `${liveFolders.toLocaleString()} 目录`;
+            document.getElementById('kpiLargestFile').textContent = U.formatBytes(liveLargest);
+            document.getElementById('kpiLargestSub').textContent = liveFiles > 0 ? `均占 ${U.formatBytes(liveAvg)}` : '';
+            document.getElementById('kpiDeltaVal').textContent = '扫描中';
+            document.getElementById('kpiScanTimeSub').textContent = U.formatDuration(Number(live.elapsedMs) || 0);
+
+            renderTypeSegmentBar(live.typeStats || []);
+            renderHeroDonut();
+            return;
+        }
+
         const ov = state.overviewData;
         if (!ov || !ov.scan) return;
         const sc = ov.scan;
         const prev = ov.previousScan;
 
+        if (heroVolLabelEl) heroVolLabelEl.textContent = curRootName ? `${curRootName} 已用物理空间` : '已用物理空间';
         document.getElementById('kpiUniqueSize').textContent = U.formatBytes(sc.uniqueSize);
-        document.getElementById('kpiHardlinkSub').textContent = `逻辑总大小 ${U.formatBytes(sc.totalSize)}`;
+        if (logicalSubEl) {
+            const showLogical = sc.totalSize !== sc.uniqueSize && sc.totalSize > 0;
+            logicalSubEl.textContent = showLogical ? `逻辑 ${U.formatBytes(sc.totalSize)}` : '';
+            logicalSubEl.classList.toggle('hidden', !showLogical);
+        }
         document.getElementById('kpiHardlinkSaved').textContent = U.formatBytes(sc.hardlinkSaved || 0);
+        if (savedWrapEl) savedWrapEl.classList.toggle('hidden', (sc.hardlinkSaved || 0) <= 0);
+        if (savedSubEl) savedSubEl.textContent = (sc.hardlinkSaved || 0) > 0 ? '已去重' : '';
         document.getElementById('kpiTotalFiles').textContent = (sc.totalFiles || 0).toLocaleString();
-        document.getElementById('kpiFoldersSub').textContent = `共 ${(sc.totalFolders || 0).toLocaleString()} 个目录`;
+        document.getElementById('kpiFoldersSub').textContent = `${(sc.totalFolders || 0).toLocaleString()} 目录`;
         document.getElementById('kpiLargestFile').textContent = U.formatBytes(ov.largestFileSize || 0);
         const avgSize = sc.totalFiles > 0 ? sc.uniqueSize / sc.totalFiles : 0;
-        document.getElementById('kpiLargestSub').textContent = `单文件均占 ${U.formatBytes(avgSize)}`;
+        document.getElementById('kpiLargestSub').textContent = sc.totalFiles > 0 ? `均占 ${U.formatBytes(avgSize)}` : '';
 
         const deltaValEl = document.getElementById('kpiDeltaVal');
         if (prev && prev.uniqueSize > 0) {
@@ -376,13 +624,14 @@
             const pct = (diff / prev.uniqueSize) * 100;
             const sign = pct > 0 ? '+' : '';
             deltaValEl.textContent = `${sign}${pct.toFixed(1)}%`;
-            document.getElementById('kpiScanTimeSub').textContent = `变化 ${diff >= 0 ? '+' : '-'}${U.formatBytes(Math.abs(diff))}`;
+            document.getElementById('kpiScanTimeSub').textContent = `${diff >= 0 ? '+' : '-'}${U.formatBytes(Math.abs(diff))}`;
         } else {
             deltaValEl.textContent = '基准';
-            document.getElementById('kpiScanTimeSub').textContent = U.formatTimeMs(sc.finishedAt || sc.startedAt);
+            document.getElementById('kpiScanTimeSub').textContent = '';
         }
 
         renderTypeSegmentBar(ov.typeStats || []);
+        renderHeroDonut();
     }
 
     function renderTypeSegmentBar(typeStats) {
@@ -393,13 +642,13 @@
 
         if (!valid.length || total <= 0) {
             bar.innerHTML = '';
-            readout.textContent = '当前目录下无文件';
+            readout.textContent = isScanningSelectedRoot() ? '实时统计中...' : '暂无文件';
             return;
         }
 
         const topStat = valid[0];
         const topPct = ((topStat.size / total) * 100).toFixed(1);
-        readout.textContent = `${U.typeLabel(topStat.type)} · ${U.formatBytes(topStat.size)} (${topPct}%) · ${topStat.count.toLocaleString()} 个文件`;
+        readout.textContent = `${U.typeLabel(topStat.type)} ${topPct}% · ${U.formatBytes(topStat.size)}`;
 
         bar.innerHTML = valid.map(s => {
             const pct = Math.max(0.8, (s.size / total) * 100);
@@ -614,8 +863,8 @@
             const pct = (((r.size || 0) / baseSize) * 100).toFixed(1);
             const checked = state.inspectorSelected.has(r.path);
             const metaText = isDir
-                ? `${r.folderCount || 0} 子目录 · ${r.fileCount || 0} 文件 · 占 ${pct}%`
-                : `${U.typeLabel(r.type)} · 占 ${pct}% · ${U.formatTimeSec(r.mtime)}`;
+                ? `${r.folderCount || 0} 目录 · ${r.fileCount || 0} 文件 · ${pct}%`
+                : `${U.typeLabel(r.type)} · ${pct}%`;
             const delDisabled = !state.writable ? 'disabled title="只读挂载不可删除"' : '';
 
             return `
@@ -632,7 +881,7 @@
                     <div class="inspector-row-right">
                         <span class="inspector-row-size">${U.formatBytes(r.size)}</span>
                         ${isDir
-                            ? `<button class="btn btn-ghost btn-sm" data-ins-drill="${U.escapeHtml(r.path)}">进入</button>`
+                            ? `<button class="btn btn-ghost btn-sm ins-arrow-btn" data-ins-drill="${U.escapeHtml(r.path)}" title="进入目录">›</button>`
                             : `<button class="btn btn-ghost btn-sm" style="color:var(--danger)" data-ins-del="${U.escapeHtml(r.path)}" ${delDisabled}>删</button>`}
                     </div>
                 </div>
@@ -716,12 +965,81 @@
     function renderExplorerChart() {
         const data = state.explorerChildren;
         if (!data) return;
-        const items = [
+        const allItems = [
             ...(data.folders || []).map(f => ({ name: f.name, path: f.path, size: f.size, fileCount: f.fileCount, folderCount: f.folderCount, kind: 'folder' })),
             ...(data.files || []).map(f => ({ name: f.name, path: f.path, size: f.size, kind: 'file' }))
-        ].sort((a, b) => b.size - a.size).slice(0, state.topLimit);
-
+        ].sort((a, b) => b.size - a.size);
+        const items = allItems.slice(0, state.topLimit);
         const activePath = state.inspectedNode ? state.inspectedNode.path : '';
+        const barListEl = document.getElementById('overviewBarList');
+        const chartStageEl = document.getElementById('overviewFolderChart');
+
+        renderHeroDonut();
+
+        if (state.chartMode === 'bar' && barListEl) {
+            barListEl.classList.remove('hidden');
+            if (chartStageEl) chartStageEl.classList.add('hidden');
+
+            if (!items.length) {
+                barListEl.innerHTML = '<div style="padding:36px 12px;text-align:center;color:var(--ink-muted);font-size:13px;">当前目录为空</div>';
+                return;
+            }
+
+            const totalSum = allItems.reduce((s, x) => s + (x.size || 0), 0) || 1;
+            const maxSize = Math.max(items[0].size || 0, 1);
+
+            barListEl.innerHTML = items.map((it, idx) => {
+                const isDir = it.kind === 'folder';
+                const pct = ((it.size || 0) / totalSum) * 100;
+                const barW = Math.max(4, ((it.size || 0) / maxSize) * 100);
+                const selected = activePath && it.path === activePath ? 'selected' : '';
+                const meta = isDir
+                    ? `${it.folderCount || 0} 目录 · ${it.fileCount || 0} 文件`
+                    : '文件';
+                return `
+                    <div class="bar-row ${selected}" data-bar-idx="${idx}">
+                        <div class="br-top">
+                            <div class="br-left">
+                                <span class="br-ico ${idx === 0 ? 'top1' : ''}">${isDir ? U.ICONS.folder : U.ICONS.file}</span>
+                                <span class="br-name" title="${U.escapeHtml(it.path)}">${isDir ? '/' : ''}${U.escapeHtml(it.name)}</span>
+                                <span class="br-meta">${U.escapeHtml(meta)}</span>
+                            </div>
+                            <div class="br-right">
+                                <span class="br-size">${U.formatBytes(it.size || 0)}</span>
+                                <span class="br-pct">${pct.toFixed(1)}%</span>
+                            </div>
+                        </div>
+                        <div class="br-track"><div class="br-fill c${idx % 6}" style="width:${barW.toFixed(1)}%"></div></div>
+                    </div>`;
+            }).join('');
+
+            barListEl.querySelectorAll('.bar-row').forEach(row => {
+                const idx = Number(row.dataset.barIdx);
+                const item = items[idx];
+                row.onclick = () => {
+                    if (!item) return;
+                    if (item.kind === 'folder' && item.path) {
+                        if (window.innerWidth <= 860) {
+                            loadExplorerDir(item.path);
+                        } else {
+                            inspectFolderNode(item, true);
+                        }
+                    } else if (item.path) {
+                        openFileDetails(item.path);
+                    }
+                };
+                row.ondblclick = () => {
+                    if (item && item.kind === 'folder' && item.path) {
+                        loadExplorerDir(item.path);
+                    }
+                };
+            });
+            return;
+        }
+
+        if (barListEl) barListEl.classList.add('hidden');
+        if (chartStageEl) chartStageEl.classList.remove('hidden');
+
         Charts.renderFolderChart(
             'overviewFolderChart',
             items,
@@ -745,6 +1063,7 @@
                 }
             }
         );
+        Charts.resizeAll();
     }
 
     // =========================================================================
@@ -817,9 +1136,11 @@
                     <td class="col-type"><span class="badge badge-neutral">${U.escapeHtml(U.typeLabel(f.type))}</span></td>
                     <td class="col-time">${U.formatTimeSec(f.mtime)}</td>
                     <td class="col-act">
-                        <button class="btn btn-ghost btn-sm" data-smb-dir="${U.escapeHtml(f.parentPath || parentDirPath(f.path))}" title="复制所在文件夹 SMB 路径">SMB</button>
-                        <button class="btn btn-ghost btn-sm" data-detail-path="${U.escapeHtml(f.path)}">详情</button>
-                        <button class="btn btn-ghost btn-sm" style="color:var(--danger)" data-del-path="${U.escapeHtml(f.path)}" ${delDisabled}>删除</button>
+                        <div class="table-act-group">
+                            <button class="btn btn-ghost btn-sm" data-smb-dir="${U.escapeHtml(f.parentPath || parentDirPath(f.path))}" title="复制所在文件夹 SMB 路径">SMB</button>
+                            <button class="btn btn-ghost btn-sm" data-detail-path="${U.escapeHtml(f.path)}">详情</button>
+                            <button class="btn btn-ghost btn-sm" style="color:var(--danger)" data-del-path="${U.escapeHtml(f.path)}" ${delDisabled}>删除</button>
+                        </div>
                     </td>
                 </tr>
             `;
@@ -852,23 +1173,182 @@
         document.getElementById(`${pagerId}_next`).onclick = () => onPageChange(page + 1);
     }
 
+    function stopDupPolling() {
+        if (state.dupPollTimer) {
+            clearInterval(state.dupPollTimer);
+            state.dupPollTimer = null;
+        }
+    }
+
+    function ensureDupPolling() {
+        if (state.dupPollTimer) return;
+        state.dupPollTimer = setInterval(async () => {
+            try {
+                const snap = await API.duplicatesStatus();
+                handleDuplicateStatus(snap);
+            } catch (_) {}
+        }, 500);
+    }
+
+    async function syncDuplicateStatusOnce() {
+        const snap = await API.duplicatesStatus();
+        handleDuplicateStatus(snap);
+    }
+
+    function restoreDupNavBadge() {
+        const badge = document.getElementById('navDupCount');
+        if (!badge) return;
+        if (state.dupReport && state.dupReport.groupCount > 0) {
+            badge.textContent = String(state.dupReport.groupCount);
+            badge.classList.remove('hidden');
+        } else {
+            badge.classList.add('hidden');
+        }
+    }
+
+    function handleDuplicateStatus(snap) {
+        const runBtn = document.getElementById('runDupCheckBtn');
+        const cancelTopBtn = document.getElementById('cancelDupCheckBtn');
+        const cancelProgBtn = document.getElementById('cancelDupProgBtn');
+        const minSizeSel = document.getElementById('dupMinSizeSelect');
+        const banner = document.getElementById('dupProgressBanner');
+        const stageEl = document.getElementById('dupProgStage');
+        const pctEl = document.getElementById('dupProgPct');
+        const statsEl = document.getElementById('dupProgStats');
+        const barEl = document.getElementById('dupProgBar');
+        const pathEl = document.getElementById('dupProgPath');
+        const summaryEl = document.getElementById('dupSummary');
+        const navBadge = document.getElementById('navDupCount');
+
+        if (snap && snap.running) {
+            state.wasDupScanning = true;
+            state.dupLiveSnap = snap;
+
+            const pct = Math.max(0, Math.min(100, Number(snap.progressPct) || 0));
+            if (banner) banner.classList.remove('hidden');
+            if (cancelTopBtn) cancelTopBtn.classList.remove('hidden');
+            if (runBtn) {
+                runBtn.disabled = true;
+                runBtn.textContent = '查重中...';
+            }
+            if (minSizeSel) minSizeSel.disabled = true;
+            if (stageEl) stageEl.textContent = snap.stageLabel || '正在查重...';
+            if (pctEl) pctEl.textContent = `${pct.toFixed(1)}%`;
+            if (barEl) barEl.style.width = `${pct.toFixed(1)}%`;
+
+            if (statsEl) {
+                const elapsed = U.formatDuration(Number(snap.elapsedMs) || 0);
+                if (snap.stage === 'partial_hash') {
+                    statsEl.textContent = `候选文件 ${Number(snap.partialDone || 0).toLocaleString()} / ${Number(snap.candidateFiles || 0).toLocaleString()} · 耗时 ${elapsed}`;
+                } else if (snap.stage === 'full_hash') {
+                    const bytesInfo = snap.totalBytes > 0
+                        ? ` · 已校验 ${U.formatBytes(snap.processedBytes || 0)} / ${U.formatBytes(snap.totalBytes)}`
+                        : '';
+                    const foundInfo = snap.groupsFound > 0 ? ` · 已发现 ${snap.groupsFound} 组` : '';
+                    statsEl.textContent = `文件 ${Number(snap.fullHashDone || 0).toLocaleString()} / ${Number(snap.fullHashTotal || 0).toLocaleString()}${bytesInfo}${foundInfo} · 耗时 ${elapsed}`;
+                } else if (snap.stage === 'aggregating') {
+                    statsEl.textContent = `正在整理重复分组 · 已发现 ${Number(snap.groupsFound || 0).toLocaleString()} 组 · 耗时 ${elapsed}`;
+                } else {
+                    statsEl.textContent = `正在筛选同大小候选文件... · 耗时 ${elapsed}`;
+                }
+            }
+            if (pathEl) pathEl.textContent = snap.currentPath || '';
+            if (navBadge) {
+                navBadge.textContent = `${Math.round(pct)}%`;
+                navBadge.classList.remove('hidden');
+            }
+            ensureDupPolling();
+            return;
+        }
+
+        stopDupPolling();
+        if (banner) banner.classList.add('hidden');
+        if (cancelTopBtn) {
+            cancelTopBtn.classList.add('hidden');
+            cancelTopBtn.disabled = false;
+            cancelTopBtn.textContent = '停止查重';
+        }
+        if (cancelProgBtn) {
+            cancelProgBtn.disabled = false;
+            cancelProgBtn.textContent = '停止查重';
+        }
+        if (runBtn) {
+            runBtn.disabled = false;
+            runBtn.textContent = '开始查重 (SHA-256)';
+        }
+        if (minSizeSel) minSizeSel.disabled = false;
+
+        if (state.wasDupScanning) {
+            state.wasDupScanning = false;
+            state.dupLiveSnap = null;
+            if (snap && snap.status === 'completed' && snap.report) {
+                if (snap.scanId === state.currentScanId) {
+                    state.dupReport = snap.report;
+                    state.dupSelected.clear();
+                    renderDuplicates(snap.report);
+                    updatePageHeader();
+                    if (snap.report.groupCount > 0) {
+                        U.toast(`查重完成：发现 ${snap.report.groupCount} 组重复文件，可释放 ${U.formatBytes(snap.report.reclaimableBytes)}`, 'ok');
+                    } else {
+                        U.toast('查重完成，未发现重复文件', 'info');
+                    }
+                } else {
+                    restoreDupNavBadge();
+                    U.toast('后台查重已完成（对应另一快照），切换回该存储卷后可查看', 'info');
+                }
+            } else if (snap && snap.status === 'cancelled') {
+                restoreDupNavBadge();
+                if (summaryEl) {
+                    summaryEl.textContent = snap.message || '已停止重复文件扫描（已完成文件的哈希缓存已保留，下次查重将自动跳过）。';
+                }
+                U.toast('已停止重复文件扫描', 'info');
+            } else if (snap && snap.status === 'failed') {
+                restoreDupNavBadge();
+                U.toast('查重失败: ' + (snap.message || '未知错误'), 'error');
+            } else {
+                restoreDupNavBadge();
+            }
+        } else {
+            restoreDupNavBadge();
+        }
+    }
+
     async function runDuplicateCheck() {
         if (!state.currentScanId) return;
-        const btn = document.getElementById('runDupCheckBtn');
         const minSize = Number(document.getElementById('dupMinSizeSelect').value || 1048576);
-        btn.disabled = true;
-        btn.textContent = '正在计算 SHA-256...';
         try {
-            const report = await API.findDuplicates(state.currentScanId, minSize);
-            state.dupReport = report;
-            state.dupSelected.clear();
-            renderDuplicates(report);
-            updatePageHeader();
+            const snap = await API.startDuplicates(state.currentScanId, minSize);
+            handleDuplicateStatus(snap);
+            ensureDupPolling();
         } catch (err) {
+            if (err.status === 409) {
+                syncDuplicateStatusOnce().catch(() => {});
+            }
             U.toast('查重失败: ' + err.message, 'error');
-        } finally {
-            btn.disabled = false;
-            btn.textContent = '开始精确查重 (SHA-256)';
+        }
+    }
+
+    async function cancelDuplicateCheck() {
+        const cancelTopBtn = document.getElementById('cancelDupCheckBtn');
+        const cancelProgBtn = document.getElementById('cancelDupProgBtn');
+        [cancelTopBtn, cancelProgBtn].forEach(b => {
+            if (b) {
+                b.disabled = true;
+                b.textContent = '正在停止...';
+            }
+        });
+        try {
+            await API.cancelDuplicates();
+            syncDuplicateStatusOnce().catch(() => {});
+            ensureDupPolling();
+        } catch (err) {
+            [cancelTopBtn, cancelProgBtn].forEach(b => {
+                if (b) {
+                    b.disabled = false;
+                    b.textContent = '停止查重';
+                }
+            });
+            U.toast('停止查重失败: ' + err.message, 'error');
         }
     }
 
@@ -990,10 +1470,12 @@
                     <td class="col-num">${U.formatBytes(s.hardlinkSaved)}</td>
                     <td class="col-num">${(s.totalFiles || 0).toLocaleString()} / ${(s.totalFolders || 0).toLocaleString()}</td>
                     <td class="col-act">
-                        ${s.hasDetails
-                            ? `<button class="btn btn-ghost btn-sm" data-load-scan="${s.id}">加载快照</button>`
-                            : `<span style="color:var(--ink-muted);margin-right:6px;">仅摘要</span>`}
-                        <button class="btn btn-ghost btn-sm" style="color:var(--danger)" data-del-scan="${s.id}">删除</button>
+                        <div class="table-act-group">
+                            ${s.hasDetails
+                                ? `<button class="btn btn-ghost btn-sm" data-load-scan="${s.id}">加载快照</button>`
+                                : `<span style="color:var(--ink-muted);margin-right:6px;">仅摘要</span>`}
+                            <button class="btn btn-ghost btn-sm" style="color:var(--danger)" data-del-scan="${s.id}">删除</button>
+                        </div>
                     </td>
                 </tr>
             `;
@@ -1620,6 +2102,13 @@
 
         if (snap && snap.running) {
             state.wasScanning = true;
+            state.scanningRootPath = snap.rootPath || state.selectedRootPath || null;
+            state.liveScanSnap = snap;
+            updateScanWarningBanner();
+            if (isScanningSelectedRoot() && state.overviewData) {
+                renderOverviewKPIAndSegments();
+                updatePageHeader();
+            }
             banner.classList.remove('hidden');
             scanBtn.disabled = true;
             if (heroScanBtn) {
@@ -1643,19 +2132,34 @@
                 heroScanBtn.disabled = false;
                 heroScanBtn.textContent = '立即开始首次扫描';
             }
+            state.scanningRootPath = null;
+            state.liveScanSnap = null;
             if (state.wasScanning && snap && snap.scanId) {
                 state.wasScanning = false;
                 if (snap.status === 'completed') {
-                    U.toast(`扫描完成：共 ${snap.scannedFiles.toLocaleString()} 文件，实际占用 ${U.formatBytes(snap.uniqueSize)}`, 'ok');
+                    const skippedTotal = (Number(snap.skippedDirs) || 0) + (Number(snap.skippedSymlinks) || 0);
+                    const skipNote = skippedTotal > 0 ? `（另有 ${skippedTotal} 个目录/软链被跳过，详情见页面顶部提示）` : '';
+                    U.toast(`扫描完成：共 ${snap.scannedFiles.toLocaleString()} 文件，实际占用 ${U.formatBytes(snap.uniqueSize)}${skipNote}`, skippedTotal > 0 ? 'info' : 'ok');
                     refreshScansAndView();
                 } else if (snap.status === 'partial') {
                     U.toast(`已取消扫描并保留部分快照：共 ${snap.scannedFiles.toLocaleString()} 文件，已统计 ${U.formatBytes(snap.uniqueSize)}`, 'ok');
                     refreshScansAndView();
                 } else if (snap.status === 'cancelled') {
                     U.toast('扫描已取消，已丢弃未完成数据', 'info');
+                    renderOverviewKPIAndSegments();
+                    updatePageHeader();
+                    updateScanWarningBanner();
                 } else if (snap.status === 'failed') {
                     U.toast('扫描失败: ' + (snap.message || '未知错误'), 'error');
+                    renderOverviewKPIAndSegments();
+                    updatePageHeader();
+                    updateScanWarningBanner();
                 }
+            } else if (state.wasScanning) {
+                state.wasScanning = false;
+                renderOverviewKPIAndSegments();
+                updatePageHeader();
+                updateScanWarningBanner();
             }
         }
     }
@@ -1674,7 +2178,11 @@
                 rootPath: (res && res.rootPath) || state.selectedRootPath,
                 scannedFiles: 0,
                 scannedFolders: 0,
+                scannedSize: 0,
                 uniqueSize: 0,
+                hardlinkSaved: 0,
+                largestFileSize: 0,
+                typeStats: [],
                 elapsedMs: 0,
                 currentPath: '正在启动扫描引擎...'
             });
@@ -1705,6 +2213,8 @@
                 loadLargeFiles(1).catch(() => {});
             } else if (name === 'coldFiles' && state.loadedColdScanId !== state.currentScanId) {
                 loadColdFiles(1).catch(() => {});
+            } else if (name === 'duplicates') {
+                syncDuplicateStatusOnce().catch(() => {});
             }
         }
     }
@@ -1724,6 +2234,13 @@
             await refreshScansAndView();
         };
         document.getElementById('refreshRootsBtn').onclick = () => syncRootsOnFocus(true);
+        document.querySelectorAll('.js-refresh-roots').forEach(btn => {
+            btn.onclick = () => syncRootsOnFocus(true);
+        });
+        const volSheetRefreshBtn = document.getElementById('volumeSheetRefreshBtn');
+        if (volSheetRefreshBtn) {
+            volSheetRefreshBtn.onclick = () => syncRootsOnFocus(true);
+        }
         window.addEventListener('focus', () => syncRootsOnFocus(false));
         document.getElementById('scanNowBtn').onclick = startScanNow;
         document.getElementById('heroStartScanBtn').onclick = startScanNow;
@@ -1809,6 +2326,8 @@
 
         // 重复文件
         document.getElementById('runDupCheckBtn').onclick = runDuplicateCheck;
+        document.getElementById('cancelDupCheckBtn').onclick = cancelDuplicateCheck;
+        document.getElementById('cancelDupProgBtn').onclick = cancelDuplicateCheck;
         document.getElementById('dupSelectKeepNewestBtn').onclick = () => autoSelectDuplicateStrategy('newest');
         document.getElementById('dupSelectKeepOldestBtn').onclick = () => autoSelectDuplicateStrategy('oldest');
         document.getElementById('dupBulkDeleteBtn').onclick = () => confirmAndDelete(Array.from(state.dupSelected));

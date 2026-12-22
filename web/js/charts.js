@@ -6,13 +6,14 @@ window.SpaceCharts = (function() {
         const dark = document.documentElement.getAttribute('data-theme') !== 'light';
         return {
             dark,
-            text: dark ? '#f4f4f5' : '#09090b',
-            sub: dark ? '#a1a1aa' : '#52525b',
-            muted: dark ? '#71717a' : '#71717a',
-            grid: dark ? '#25262e' : '#e4e4e7',
-            tooltipBg: dark ? '#17171d' : '#ffffff',
-            tooltipBorder: dark ? '#393a46' : '#cbd5e1',
-            accent: dark ? '#3b82f6' : '#2563eb',
+            canvas: dark ? '#14171d' : '#ffffff',
+            text: dark ? '#f7f8fa' : '#0c111d',
+            sub: dark ? '#a3aab8' : '#475467',
+            muted: dark ? '#6c7382' : '#667085',
+            grid: dark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)',
+            tooltipBg: dark ? '#14171d' : '#ffffff',
+            tooltipBorder: dark ? 'rgba(255,255,255,0.16)' : 'rgba(15,23,42,0.14)',
+            accent: dark ? '#a3ff12' : '#65c400',
             teal: dark ? '#2dd4bf' : '#0d9488'
         };
     }
@@ -20,19 +21,19 @@ window.SpaceCharts = (function() {
     function getTonePalette(dark) {
         if (dark) {
             return [
-                { bg: 'rgba(59, 130, 246, 0.16)', border: 'rgba(59, 130, 246, 0.45)', accent: '#60a5fa' },
-                { bg: 'rgba(45, 212, 191, 0.14)', border: 'rgba(45, 212, 191, 0.40)', accent: '#2dd4bf' },
-                { bg: 'rgba(129, 140, 248, 0.15)', border: 'rgba(129, 140, 248, 0.40)', accent: '#a5b4fc' },
-                { bg: 'rgba(251, 191, 36, 0.13)', border: 'rgba(251, 191, 36, 0.38)', accent: '#fbbf24' },
-                { bg: 'rgba(148, 163, 184, 0.12)', border: 'rgba(148, 163, 184, 0.30)', accent: '#94a3b8' }
+                { bg: '#162413', selectedBg: '#1f3619', accent: '#a3ff12' },
+                { bg: '#122626', selectedBg: '#173636', accent: '#2dd4bf' },
+                { bg: '#152236', selectedBg: '#1c2f4a', accent: '#38bdf8' },
+                { bg: '#201e36', selectedBg: '#2b2848', accent: '#818cf8' },
+                { bg: '#292114', selectedBg: '#382c1a', accent: '#fbbf24' }
             ];
         }
         return [
-            { bg: 'rgba(37, 99, 235, 0.10)', border: 'rgba(37, 99, 235, 0.35)', accent: '#2563eb' },
-            { bg: 'rgba(13, 148, 136, 0.10)', border: 'rgba(13, 148, 136, 0.32)', accent: '#0d9488' },
-            { bg: 'rgba(99, 102, 241, 0.10)', border: 'rgba(99, 102, 241, 0.32)', accent: '#6366f1' },
-            { bg: 'rgba(217, 119, 6, 0.10)', border: 'rgba(217, 119, 6, 0.32)', accent: '#d97706' },
-            { bg: 'rgba(100, 116, 139, 0.08)', border: 'rgba(100, 116, 139, 0.25)', accent: '#64748b' }
+            { bg: '#eefce0', selectedBg: '#dff7c5', accent: '#65c400' },
+            { bg: '#e6f6f3', selectedBg: '#d2eee9', accent: '#0d9488' },
+            { bg: '#eaf3ff', selectedBg: '#d7e8ff', accent: '#0284c7' },
+            { bg: '#efedff', selectedBg: '#e1dcff', accent: '#6366f1' },
+            { bg: '#fdf4e3', selectedBg: '#fae8c5', accent: '#d97706' }
         ];
     }
 
@@ -77,10 +78,12 @@ window.SpaceCharts = (function() {
         }
 
         const totalSum = list.reduce((s, x) => s + (x.size || 0), 0) || 1;
+        const isMobile = window.innerWidth <= 720;
 
         if (mode === 'treemap') {
             chart.setOption({
                 tooltip: {
+                    confine: true,
                     backgroundColor: theme.tooltipBg,
                     borderColor: theme.tooltipBorder,
                     textStyle: { color: theme.text, fontSize: 12 },
@@ -103,7 +106,7 @@ window.SpaceCharts = (function() {
                     label: {
                         show: true,
                         position: 'insideTopLeft',
-                        padding: [10, 12],
+                        padding: isMobile ? [6, 8] : [10, 12],
                         formatter: params => {
                             const d = params.data || {};
                             const pct = (((d.rawSize || 0) / totalSum) * 100).toFixed(1);
@@ -111,15 +114,16 @@ window.SpaceCharts = (function() {
                             return `{name|${prefix}${d.name}}  {pct|${pct}%}\n{size|${U.formatBytes(d.rawSize)}}`;
                         },
                         rich: {
-                            name: { color: theme.text, fontSize: 12, fontWeight: 700, lineHeight: 20 },
-                            pct: { color: theme.sub, fontSize: 11, fontFamily: 'ui-monospace, monospace' },
-                            size: { color: theme.text, fontSize: 16, fontWeight: 800, fontFamily: 'ui-monospace, monospace', lineHeight: 28 }
+                            name: { color: theme.text, fontSize: isMobile ? 11 : 12, fontWeight: 700, fontFamily: 'Inter, PingFang SC, Microsoft YaHei, sans-serif', lineHeight: isMobile ? 16 : 20 },
+                            pct: { color: theme.muted, fontSize: 11, fontWeight: 700, fontFamily: 'Inter, PingFang SC, Microsoft YaHei, sans-serif' },
+                            size: { color: theme.text, fontSize: isMobile ? 13 : 16, fontWeight: 800, fontFamily: 'Inter, PingFang SC, Microsoft YaHei, sans-serif', lineHeight: isMobile ? 20 : 26 }
                         }
                     },
                     upperLabel: { show: false },
                     itemStyle: {
-                        gapWidth: 6,
-                        borderRadius: 10
+                        gapWidth: isMobile ? 4 : 6,
+                        borderRadius: 8,
+                        borderColor: theme.canvas
                     },
                     data: list.map((it, idx) => {
                         const t = tones[idx % tones.length];
@@ -131,10 +135,10 @@ window.SpaceCharts = (function() {
                             path: it.path,
                             kind: it.kind,
                             itemStyle: {
-                                color: t.bg,
-                                borderColor: isSelected ? theme.accent : t.border,
-                                borderWidth: isSelected ? 2 : 1,
-                                borderRadius: 10
+                                color: isSelected ? t.selectedBg : t.bg,
+                                borderColor: theme.canvas,
+                                borderWidth: 1,
+                                borderRadius: 8
                             }
                         };
                     })
@@ -142,9 +146,11 @@ window.SpaceCharts = (function() {
             }, true);
         } else {
             const reversed = list.slice().reverse();
+            const maxLen = isMobile ? 12 : 22;
             chart.setOption({
                 tooltip: {
                     trigger: 'axis',
+                    confine: true,
                     axisPointer: { type: 'shadow' },
                     backgroundColor: theme.tooltipBg,
                     borderColor: theme.tooltipBorder,
@@ -157,7 +163,7 @@ window.SpaceCharts = (function() {
                         return `<strong>${U.escapeHtml(d.fullName || p.name)}</strong><br/>占用：${U.formatBytes(d.value)} (${pct}%)`;
                     }
                 },
-                grid: { left: 10, right: 26, top: 8, bottom: 16, containLabel: true },
+                grid: { left: 10, right: isMobile ? 14 : 26, top: 8, bottom: 16, containLabel: true },
                 xAxis: {
                     type: 'value',
                     splitLine: { lineStyle: { color: theme.grid, type: 'dashed' } },
@@ -167,11 +173,11 @@ window.SpaceCharts = (function() {
                     type: 'category',
                     data: reversed.map(it => {
                         const prefix = it.kind === 'folder' ? '/' : '';
-                        const shortName = it.name.length > 22 ? it.name.slice(0, 22) + '...' : it.name;
+                        const shortName = it.name.length > maxLen ? it.name.slice(0, maxLen) + '...' : it.name;
                         return prefix + shortName;
                     }),
                     axisLine: { lineStyle: { color: theme.grid } },
-                    axisLabel: { color: theme.text, fontSize: 12, fontFamily: 'ui-monospace, monospace' }
+                    axisLabel: { color: theme.text, fontSize: isMobile ? 11 : 12, fontFamily: 'ui-monospace, monospace' }
                 },
                 series: [{
                     type: 'bar',
@@ -284,6 +290,7 @@ window.SpaceCharts = (function() {
         chart.setOption({
             tooltip: {
                 trigger: 'axis',
+                confine: true,
                 backgroundColor: theme.tooltipBg,
                 borderColor: theme.tooltipBorder,
                 textStyle: { color: theme.text, fontSize: 12 },

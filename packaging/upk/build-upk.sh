@@ -62,11 +62,13 @@ cp "${AMD64_BIN}" "${PROJ_DIR}/rootfs_amd64/bin/spacemap"
 cp "${ARM64_BIN}" "${PROJ_DIR}/rootfs_arm64/bin/spacemap"
 chmod 755 "${PROJ_DIR}/rootfs_amd64/bin/spacemap" "${PROJ_DIR}/rootfs_arm64/bin/spacemap"
 
-echo "==> 执行 ugcli check & pack..."
+UPK_BUILD_NUM="${UPK_BUILD_NUM:-1}"
+
+echo "==> 执行 ugcli check & pack (build=${UPK_BUILD_NUM})..."
 (
     cd "${PROJ_DIR}"
     "${UGCLI}" check
-    "${UGCLI}" pack --arch all --build 1
+    "${UGCLI}" pack --arch all --build "${UPK_BUILD_NUM}"
 )
 
 mkdir -p "${OUT_DIR}"

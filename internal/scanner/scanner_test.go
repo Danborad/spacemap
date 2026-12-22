@@ -2,9 +2,11 @@ package scanner_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -91,6 +93,10 @@ func TestScanHardlinksDuplicatesAndDeleteSync(t *testing.T) {
 	}
 	if rec.HardlinkSaved != 1024*1024 {
 		t.Fatalf("expected hardlinkSaved 1MB, got %d", rec.HardlinkSaved)
+	}
+	prog := mgr.Status()
+	if prog.LargestFileSize != 1024*1024 || len(prog.TypeStats) == 0 {
+		t.Fatalf("expected progress LargestFileSize > 0 and TypeStats non-empty, got %+v", prog)
 	}
 
 	// 验证精确查重：只应发现 dup1/dup2 一组，不应把硬链接算作重复释放空间
@@ -257,5 +263,182 @@ done1:
 done2:
 	if final2.Status != "cancelled" && final2.Status != "completed" {
 		t.Fatalf("expected cancelled or completed status, got %s", final2.Status)
+	}
+}
+
+func TestScanReportsSkippedPermissionAndSymlinks(t *testing.T) {
+	tmpRoot := t.TempDir()
+	dataDir := filepath.Join(tmpRoot, "_data")
+	scanRoot := filepath.Join(tmpRoot, "share3")
+	normalDir := filepath.Join(scanRoot, "normal")
+	extTarget := filepath.Join(tmpRoot, "external_secret")
+	for _, d := range []string{normalDir, extTarget} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(normalDir, "ok.bin"), make([]byte, 2048), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extTarget, "big.iso"), make([]byte, 8192), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(extTarget, filepath.Join(scanRoot, "linked_media")); err != nil {
+		t.Fatal(err)
+	}
+
+	database, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	mgr := scanner.NewManager(database)
+	ch := mgr.Subscribe()
+	defer mgr.Unsubscribe(ch)
+
+	scanID, err := mgr.ScanSync(context.Background(), scanRoot, 32)
+	if err != nil {
+		t.Fatalf("ScanSync failed: %v", err)
+	}
+
+	rec, err := database.GetScanByID(scanID)
+	if err != nil || rec == nil {
+		t.Fatalf("GetScanByID failed: %v", err)
+	}
+	if rec.Status != "completed" || rec.TotalFiles != 1 {
+		t.Fatalf("expected completed with 1 normal file, got %+v", rec)
+	}
+	if !strings.Contains(rec.ErrorMsg, "符号链接") || !strings.Contains(rec.ErrorMsg, "linked_media") {
+		t.Fatalf("expected skipped symlink diagnostic message, got %q", rec.ErrorMsg)
+	}
+}
+
+func TestDuplicateManagerProgressAndCancel(t *testing.T) {
+	tmpRoot := t.TempDir()
+	dataDir := filepath.Join(tmpRoot, "_data")
+	scanRoot := filepath.Join(tmpRoot, "dupshare")
+	if err := os.MkdirAll(scanRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	payload := make([]byte, 2*1024*1024)
+	for i := range payload {
+		payload[i] = byte((i * 17 + 11) % 251)
+	}
+	f1 := filepath.Join(scanRoot, "movie_a.bin")
+	f2 := filepath.Join(scanRoot, "movie_b.bin")
+	if err := os.WriteFile(f1, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f2, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	database, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	scanMgr := scanner.NewManager(database)
+	scanID, err := scanMgr.ScanSync(context.Background(), scanRoot, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 确定性验证 FindDuplicatesWithProgress 阶段回调与全量哈希阶段立即取消（不得吞掉 context.Canceled）
+	ctx, cancel := context.WithCancel(context.Background())
+	stagesSeen := map[string]bool{}
+	var sawBytes bool
+	_, err = scanner.FindDuplicatesWithProgress(ctx, database, scanID, 1024, func(p scanner.DuplicateProgress) {
+		stagesSeen[p.Stage] = true
+		if p.Stage == "full_hash" {
+			if p.TotalBytes > 0 {
+				sawBytes = true
+			}
+			cancel()
+		}
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled when cancelled during full_hash, got %v", err)
+	}
+	for _, st := range []string{"preparing", "partial_hash", "full_hash"} {
+		if !stagesSeen[st] {
+			t.Fatalf("expected stage %q to be reported, got %+v", st, stagesSeen)
+		}
+	}
+	if !sawBytes {
+		t.Fatalf("expected TotalBytes > 0 during full_hash stage")
+	}
+
+	// 2. 验证 DuplicateManager 异步执行、完成报告、并发拒绝与 ClearReport
+	dupMgr := scanner.NewDuplicateManager(database)
+	if dupMgr.Cancel() {
+		t.Fatalf("expected Cancel() to return false when idle")
+	}
+	if _, err := dupMgr.StartAsync(scanID, 1024); err != nil {
+		t.Fatalf("StartAsync failed: %v", err)
+	}
+	// 如果任务仍在运行，并发 StartAsync 必须返回错误
+	if _, err := dupMgr.StartAsync(scanID, 1024); err == nil {
+		// 可能因文件很小已瞬间完成，此时检查 status 确认已完成
+		if dupMgr.IsRunning() {
+			t.Fatalf("expected concurrent StartAsync to fail while running")
+		}
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	var final scanner.DuplicateProgress
+	for time.Now().Before(deadline) {
+		final = dupMgr.Status()
+		if !final.Running && final.Status != "idle" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if final.Status != "completed" || final.Report == nil || final.Report.GroupCount != 1 {
+		t.Fatalf("expected completed report with 1 group, got %+v", final)
+	}
+	dupMgr.ClearReport()
+	if dupMgr.Status().Report != nil {
+		t.Fatalf("expected report cleared after ClearReport()")
+	}
+
+	// 3. 验证较大文件场景下 DuplicateManager.Cancel() 能 cleanly 中止并进入 cancelled 状态
+	bigDir := filepath.Join(tmpRoot, "bigdups")
+	if err := os.MkdirAll(bigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bigBuf := make([]byte, 32*1024*1024)
+	for i := range bigBuf {
+		bigBuf[i] = byte(i % 241)
+	}
+	for i := 0; i < 4; i++ {
+		if err := os.WriteFile(filepath.Join(bigDir, fmt.Sprintf("big_%d.bin", i)), bigBuf, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bigScanID, err := scanMgr.ScanSync(context.Background(), bigDir, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dupMgr.StartAsync(bigScanID, 1024); err != nil {
+		t.Fatalf("StartAsync big failed: %v", err)
+	}
+	cancelled := dupMgr.Cancel()
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		final = dupMgr.Status()
+		if !final.Running {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if cancelled && final.Status != "cancelled" && final.Status != "completed" {
+		t.Fatalf("expected cancelled or completed status after Cancel(), got %+v", final)
+	}
+	if final.Running {
+		t.Fatalf("expected DuplicateManager stopped after Cancel(), got %+v", final)
 	}
 }

@@ -31,13 +31,13 @@ window.SpaceUtils = (function() {
     };
 
     const TYPE_COLORS = {
-        video: '#3b82f6',
-        image: '#14b8a6',
-        audio: '#8b5cf6',
-        document: '#6366f1',
-        archive: '#f59e0b',
-        code: '#0ea5e9',
-        other: '#64748b'
+        video: '#4f7df3',
+        image: '#2bb5a0',
+        audio: '#9575f5',
+        document: '#6875f5',
+        archive: '#e09f3e',
+        code: '#38a3d1',
+        other: '#8e96a4'
     };
 
     function mountIcons() {

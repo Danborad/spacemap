@@ -101,6 +101,15 @@ window.SpaceAPI = (function() {
             method: 'POST',
             body: JSON.stringify({ minSize })
         }),
+        startDuplicates: (id, minSize) => request(`/api/scans/${id}/duplicates/start`, {
+            method: 'POST',
+            body: JSON.stringify({ minSize })
+        }),
+        duplicatesStatus: () => request('/api/duplicates/status'),
+        cancelDuplicates: () => request('/api/duplicates/cancel', {
+            method: 'POST',
+            body: '{}'
+        }),
         fileDetails: (filePath) => request(`/api/file/details?path=${encodeURIComponent(filePath)}`),
         deleteFiles: (paths) => request('/api/files/delete', {
             method: 'POST',
