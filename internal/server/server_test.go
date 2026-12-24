@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -103,7 +104,7 @@ func TestDuplicateAsyncEndpoints(t *testing.T) {
 	defer database.Close()
 
 	cfg := &config.Config{
-		Version:  "2.5.1",
+		Version:  "2.5.2",
 		DataDir:  dataDir,
 		Platform: config.PlatformDocker,
 	}
@@ -172,5 +173,163 @@ func TestDuplicateAsyncEndpoints(t *testing.T) {
 	}
 	if !cancelResp.Success || cancelResp.Data.Cancelled {
 		t.Fatalf("expected cancelled=false when idle, got %+v", cancelResp)
+	}
+}
+
+func TestHardlinkFilesEndpoint(t *testing.T) {
+	tmpRoot := t.TempDir()
+	dataDir := filepath.Join(tmpRoot, "_data")
+	scanRoot := filepath.Join(tmpRoot, "share")
+	if err := os.MkdirAll(scanRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const fileSize = 256 * 1024
+	payload := make([]byte, fileSize)
+	for i := range payload {
+		payload[i] = byte((i * 13 + 9) % 251)
+	}
+	srcFile := filepath.Join(scanRoot, "orig.bin")
+	dstFile := filepath.Join(scanRoot, "copy.bin")
+	if err := os.WriteFile(srcFile, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dstFile, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	database, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	t.Setenv("SCAN_PATHS", scanRoot)
+	cfg := &config.Config{
+		Version:  "2.5.2",
+		DataDir:  dataDir,
+		Platform: config.PlatformDocker,
+	}
+	authMgr := auth.New(database)
+	scanMgr := scanner.NewManager(database)
+	sched := scheduler.New(cfg, database, scanMgr)
+	upd := updater.New(cfg, database, scanMgr.IsRunning, nil)
+	srv := New(cfg, database, authMgr, scanMgr, sched, upd)
+
+	scanID, err := scanMgr.ScanSync(context.Background(), scanRoot, 16)
+	if err != nil {
+		t.Fatalf("ScanSync failed: %v", err)
+	}
+	report, err := scanner.FindDuplicates(context.Background(), database, scanID, 1024)
+	if err != nil || report.GroupCount != 1 {
+		t.Fatalf("expected 1 duplicate group, got %+v err=%v", report, err)
+	}
+
+	reqBody, _ := json.Marshal(map[string]any{
+		"scanId": scanID,
+		"groups": []map[string]any{
+			{
+				"hash":    report.Groups[0].Hash,
+				"source":  srcFile,
+				"targets": []string{dstFile},
+			},
+		},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/files/hardlink", bytes.NewReader(reqBody))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/files/hardlink, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Linked     []scanner.HardlinkLinkedItem  `json:"linked"`
+			Skipped    []scanner.HardlinkSkippedItem `json:"skipped"`
+			Failed     []scanner.HardlinkFailedItem  `json:"failed"`
+			SavedBytes int64                         `json:"savedBytes"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response failed: %v", err)
+	}
+	if !resp.Success || len(resp.Data.Linked) != 1 || len(resp.Data.Failed) != 0 || resp.Data.SavedBytes != fileSize {
+		t.Fatalf("unexpected hardlink response: %+v", resp)
+	}
+
+	info1, _ := os.Lstat(srcFile)
+	info2, _ := os.Lstat(dstFile)
+	st1 := info1.Sys().(*syscall.Stat_t)
+	st2 := info2.Sys().(*syscall.Stat_t)
+	if st1.Ino != st2.Ino || st1.Nlink != 2 {
+		t.Fatalf("expected same inode with nlink=2, got %d(%d) vs %d", st1.Ino, st1.Nlink, st2.Ino)
+	}
+
+	scanAfter, _ := database.GetScanByID(scanID)
+	if scanAfter.HardlinkSaved != fileSize {
+		t.Fatalf("expected hardlink_saved=%d, got %d", fileSize, scanAfter.HardlinkSaved)
+	}
+
+	// 2. 缺少或非法 SHA-256 必须被拒绝
+	badHashBody, _ := json.Marshal(map[string]any{
+		"scanId": scanID,
+		"groups": []map[string]any{
+			{
+				"hash":    "not-a-valid-sha256",
+				"source":  srcFile,
+				"targets": []string{dstFile},
+			},
+		},
+	})
+	bhReq := httptest.NewRequest(http.MethodPost, "/api/files/hardlink", bytes.NewReader(badHashBody))
+	bhReq.Header.Set("Content-Type", "application/json")
+	bhRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(bhRec, bhReq)
+	var bhResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Linked []scanner.HardlinkLinkedItem `json:"linked"`
+			Failed []scanner.HardlinkFailedItem `json:"failed"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(bhRec.Body.Bytes(), &bhResp)
+	if len(bhResp.Data.Linked) != 0 || len(bhResp.Data.Failed) != 1 {
+		t.Fatalf("expected invalid hash rejected, got %+v", bhResp)
+	}
+
+	// 3. 叶子符号链接必须被拒绝（不得删除/替换符号链接或穿透操作其目标文件）
+	symPath := filepath.Join(scanRoot, "sym_copy.bin")
+	if err := os.Symlink(dstFile, symPath); err != nil {
+		t.Fatal(err)
+	}
+	symBody, _ := json.Marshal(map[string]any{
+		"scanId": scanID,
+		"groups": []map[string]any{
+			{
+				"hash":    report.Groups[0].Hash,
+				"source":  srcFile,
+				"targets": []string{symPath},
+			},
+		},
+	})
+	symReq := httptest.NewRequest(http.MethodPost, "/api/files/hardlink", bytes.NewReader(symBody))
+	symReq.Header.Set("Content-Type", "application/json")
+	symRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(symRec, symReq)
+	var symResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Linked []scanner.HardlinkLinkedItem `json:"linked"`
+			Failed []scanner.HardlinkFailedItem `json:"failed"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(symRec.Body.Bytes(), &symResp)
+	if len(symResp.Data.Linked) != 0 || len(symResp.Data.Failed) != 1 {
+		t.Fatalf("expected symlink target rejected, got %+v", symResp)
+	}
+	if symInfo, err := os.Lstat(symPath); err != nil || symInfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected symlink preserved untouched, info=%v err=%v", symInfo, err)
 	}
 }

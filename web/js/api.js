@@ -115,6 +115,10 @@ window.SpaceAPI = (function() {
             method: 'POST',
             body: JSON.stringify({ paths })
         }),
+        hardlinkFiles: (scanId, groups) => request('/api/files/hardlink', {
+            method: 'POST',
+            body: JSON.stringify({ scanId: scanId || 0, groups })
+        }),
         getUpdateStatus: () => request('/api/update/status'),
         saveUpdateConfig: (cfg) => request('/api/update/config', {
             method: 'POST',

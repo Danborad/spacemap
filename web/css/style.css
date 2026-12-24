@@ -863,12 +863,14 @@ button, input, select { font: inherit; color: inherit; }
     box-shadow: 0 0 12px var(--neon-glow);
     transition: width 0.2s ease;
 }
+.dup-bulk-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .dup-groups { display: flex; flex-direction: column; gap: 12px; }
 .dup-group { border: 1px solid var(--line); border-radius: 16px; overflow: hidden; background: var(--surface); }
 .dup-group-head {
     padding: 11px 14px; background: var(--surface-pill); border-bottom: 1px solid var(--line);
     display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 12px; font-weight: 700;
 }
+.dup-group-head-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .dup-hash { color: var(--ink-muted); }
 .dup-file-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-top: 1px solid var(--line); font-size: 12px; }
 .dup-file-row:first-child { border-top: 0; }
@@ -1066,6 +1068,8 @@ button, input, select { font: inherit; color: inherit; }
     .dup-progress-top { flex-direction: column; align-items: stretch; }
     .dup-progress-top .btn { width: 100%; }
     .pager { justify-content: center; flex-wrap: wrap; }
+    .dup-bulk-actions { width: 100%; }
+    .dup-bulk-actions .btn { flex: 1; min-width: 110px; }
     .dup-file-row { flex-direction: column; align-items: stretch; gap: 8px; }
     .dup-file-path { white-space: normal; word-break: break-all; }
     .add-path-row { flex-direction: column; }

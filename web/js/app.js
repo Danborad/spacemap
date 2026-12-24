@@ -83,6 +83,7 @@
         dupPollTimer: null,
         wasDupScanning: false,
         dupLiveSnap: null,
+        isHardlinking: false,
 
         // 冷数据
         coldPage: 1,
@@ -441,6 +442,8 @@
         document.getElementById('dupGroupsContainer').innerHTML = '';
         document.getElementById('dupSelectKeepNewestBtn').classList.add('hidden');
         document.getElementById('dupSelectKeepOldestBtn').classList.add('hidden');
+        document.getElementById('dupHardlinkAllBtn')?.classList.add('hidden');
+        document.getElementById('dupBulkHardlinkBtn')?.classList.add('hidden');
         document.getElementById('dupBulkDeleteBtn').classList.add('hidden');
         if (!state.wasDupScanning) {
             document.getElementById('navDupCount').classList.add('hidden');
@@ -1352,6 +1355,241 @@
         }
     }
 
+    function inodeDev(inodeKey) {
+        if (!inodeKey) return '';
+        const idx = String(inodeKey).indexOf(':');
+        return idx > 0 ? String(inodeKey).slice(0, idx) : '';
+    }
+
+    function countDistinctPhysicalInodes(files) {
+        const seen = new Set();
+        let count = 0;
+        (files || []).forEach(f => {
+            if (!f.inodeKey) {
+                count++;
+                return;
+            }
+            if (!seen.has(f.inodeKey)) {
+                seen.add(f.inodeKey);
+                count++;
+            }
+        });
+        return count;
+    }
+
+    function updateDupActionBtns() {
+        const n = state.dupSelected.size;
+        const hlBtn = document.getElementById('dupBulkHardlinkBtn');
+        const delBtn = document.getElementById('dupBulkDeleteBtn');
+        const hlAllBtn = document.getElementById('dupHardlinkAllBtn');
+        if (hlBtn) {
+            hlBtn.classList.toggle('hidden', n === 0 || !state.writable);
+            hlBtn.textContent = `硬链接选中 (${n})`;
+        }
+        if (delBtn) {
+            delBtn.classList.toggle('hidden', n === 0 || !state.writable);
+            delBtn.textContent = `删除选中 (${n})`;
+        }
+        if (hlAllBtn) {
+            const hasGroups = !!(state.dupReport && state.dupReport.groupCount > 0);
+            hlAllBtn.classList.toggle('hidden', !hasGroups || !state.writable);
+        }
+    }
+
+    function buildHardlinkPlanForGroup(group, selectedSet) {
+        const files = (group && group.files) || [];
+        const buckets = new Map();
+        files.forEach(f => {
+            const dev = inodeDev(f.inodeKey);
+            if (!buckets.has(dev)) buckets.set(dev, []);
+            buckets.get(dev).push(f);
+        });
+
+        const jobs = [];
+        let estimatedSavedBytes = 0;
+        let skippedCrossDev = 0;
+
+        buckets.forEach(list => {
+            const active = selectedSet ? list.filter(f => selectedSet.has(f.path)) : list;
+            if (!active.length) return;
+
+            let source = null;
+            if (selectedSet) {
+                source = list.find(f => !selectedSet.has(f.path)) || active[0];
+            } else {
+                source = list[0];
+            }
+
+            const targets = [];
+            const seenOldInodes = new Set();
+            const inodeCountsInGroup = new Map();
+            files.forEach(f => {
+                if (f.inodeKey) {
+                    inodeCountsInGroup.set(f.inodeKey, (inodeCountsInGroup.get(f.inodeKey) || 0) + 1);
+                }
+            });
+
+            active.forEach(f => {
+                if (f.path === source.path) return;
+                if (source.inodeKey && f.inodeKey && source.inodeKey === f.inodeKey) return;
+                targets.push(f.path);
+                if (!f.inodeKey) {
+                    estimatedSavedBytes += Number(f.size) || 0;
+                } else if (!seenOldInodes.has(f.inodeKey)) {
+                    const totalWithOld = inodeCountsInGroup.get(f.inodeKey) || 1;
+                    const targetsWithOld = active.filter(x => x.path !== source.path && x.inodeKey === f.inodeKey).length;
+                    if (targetsWithOld >= totalWithOld) {
+                        estimatedSavedBytes += Number(f.size) || 0;
+                        seenOldInodes.add(f.inodeKey);
+                    }
+                }
+            });
+
+            if (targets.length > 0) {
+                jobs.push({
+                    hash: group.hash || '',
+                    source: source.path,
+                    targets
+                });
+            } else if (selectedSet && list.length < 2 && buckets.size > 1) {
+                skippedCrossDev += active.length;
+            }
+        });
+
+        return { jobs, estimatedSavedBytes, skippedCrossDev };
+    }
+
+    async function confirmAndHardlinkGroups(groups, selectedSet) {
+        if (state.isHardlinking) {
+            U.toast('正在执行硬链接操作，请稍候...', 'info');
+            return;
+        }
+        if (!groups || !groups.length) return;
+        if (!state.writable) {
+            U.toast('当前扫描路径为只读挂载或无写入权限，无法创建硬链接', 'error');
+            return;
+        }
+
+        const jobs = [];
+        const previewItems = [];
+        let targetCount = 0;
+        let estimatedSaved = 0;
+        let skippedCrossDev = 0;
+
+        groups.forEach(g => {
+            const plan = buildHardlinkPlanForGroup(g, selectedSet);
+            plan.jobs.forEach(j => {
+                jobs.push(j);
+                j.targets.forEach(t => {
+                    targetCount++;
+                    previewItems.push(`${t}  →  链接至 ${j.source}`);
+                });
+            });
+            estimatedSaved += plan.estimatedSavedBytes;
+            skippedCrossDev += plan.skippedCrossDev;
+        });
+
+        if (!jobs.length || targetCount === 0) {
+            U.toast('所选重复文件分布在不同存储卷或已共享硬链接，无法跨卷创建硬链接', 'info');
+            return;
+        }
+
+        const crossHint = skippedCrossDev > 0 ? `（另有 ${skippedCrossDev} 个跨卷文件已自动跳过）` : '';
+        const ok = await U.confirmDialog({
+            title: `硬链接合并 ${targetCount} 个重复副本`,
+            desc: `将使用同目录临时硬链接并原子替换，预计可节省约 ${U.formatBytes(estimatedSaved)} 物理空间${crossHint}。注意：硬链接共享同一份磁盘数据，后续修改任一路径的文件内容会同步影响其他链接副本，但删除其中某个路径不会影响其余副本。`,
+            items: previewItems,
+            okText: `确认硬链接 (${targetCount})`,
+            okClass: 'btn-neon'
+        });
+        if (!ok) return;
+
+        state.isHardlinking = true;
+        const hlAllBtn = document.getElementById('dupHardlinkAllBtn');
+        const hlBulkBtn = document.getElementById('dupBulkHardlinkBtn');
+        const grpBtns = Array.from(document.querySelectorAll('[data-hl-group]'));
+        const prevAllText = hlAllBtn ? hlAllBtn.textContent : '';
+        const prevBulkText = hlBulkBtn ? hlBulkBtn.textContent : '';
+        if (hlAllBtn) { hlAllBtn.disabled = true; hlAllBtn.textContent = '硬链接处理中...'; }
+        if (hlBulkBtn) { hlBulkBtn.disabled = true; hlBulkBtn.textContent = '硬链接处理中...'; }
+        grpBtns.forEach(b => { b.disabled = true; });
+
+        try {
+            const res = await API.hardlinkFiles(state.currentScanId, jobs);
+            const linked = res.linked || [];
+            const skipped = res.skipped || [];
+            const failed = res.failed || [];
+            const savedBytes = Number(res.savedBytes) || 0;
+
+            if (linked.length > 0 && state.dupReport && Array.isArray(state.dupReport.groups)) {
+                const inodeByPath = new Map();
+                linked.forEach(it => {
+                    inodeByPath.set(it.target, it.inodeKey);
+                    state.dupSelected.delete(it.target);
+                });
+
+                const nextGroups = [];
+                let totalReclaim = 0;
+                let totalFiles = 0;
+                state.dupReport.groups.forEach(g => {
+                    const updatedFiles = (g.files || []).map(f =>
+                        inodeByPath.has(f.path) ? { ...f, inodeKey: inodeByPath.get(f.path) } : f
+                    );
+                    const distinct = countDistinctPhysicalInodes(updatedFiles);
+                    if (distinct >= 2) {
+                        const reclaim = (distinct - 1) * (Number(g.size) || 0);
+                        totalReclaim += reclaim;
+                        totalFiles += updatedFiles.length;
+                        nextGroups.push({
+                            ...g,
+                            files: updatedFiles,
+                            count: updatedFiles.length,
+                            reclaimableBytes: reclaim
+                        });
+                    }
+                });
+
+                state.dupReport = {
+                    ...state.dupReport,
+                    groups: nextGroups,
+                    groupCount: nextGroups.length,
+                    duplicateFiles: totalFiles,
+                    reclaimableBytes: totalReclaim
+                };
+                renderDuplicates(state.dupReport);
+                updatePageHeader();
+
+                if (state.currentScanId) {
+                    try {
+                        const ov = await API.scanOverview(state.currentScanId);
+                        state.overviewData = ov;
+                        renderOverviewKPIAndSegments();
+                    } catch (_) {}
+                }
+            }
+
+            if (linked.length > 0) {
+                const extra = [];
+                if (skipped.length) extra.push(`跳过 ${skipped.length} 个`);
+                if (failed.length) extra.push(`失败 ${failed.length} 个`);
+                const suffix = extra.length ? `（${extra.join('，')}）` : '';
+                U.toast(`成功硬链接 ${linked.length} 个副本，节省 ${U.formatBytes(savedBytes)}${suffix}`, failed.length ? 'info' : 'ok');
+            } else if (failed.length > 0) {
+                U.toast('硬链接失败: ' + (failed[0].error || '未知错误'), 'error');
+            } else if (skipped.length > 0) {
+                U.toast('已跳过: ' + (skipped[0].reason || '无需重复链接'), 'info');
+            }
+        } catch (err) {
+            U.toast('硬链接请求失败: ' + err.message, 'error');
+        } finally {
+            state.isHardlinking = false;
+            if (hlAllBtn) { hlAllBtn.disabled = false; hlAllBtn.textContent = prevAllText; }
+            if (hlBulkBtn) { hlBulkBtn.disabled = false; hlBulkBtn.textContent = prevBulkText; }
+            grpBtns.forEach(b => { b.disabled = false; });
+            updateDupActionBtns();
+        }
+    }
+
     function renderDuplicates(report) {
         const summary = document.getElementById('dupSummary');
         const box = document.getElementById('dupGroupsContainer');
@@ -1365,7 +1603,7 @@
             keepNewBtn.classList.add('hidden');
             keepOldBtn.classList.add('hidden');
             countBadge.classList.add('hidden');
-            updateBulkBtn('dupBulkDeleteBtn', state.dupSelected);
+            updateDupActionBtns();
             return;
         }
 
@@ -1374,18 +1612,32 @@
         summary.textContent = `共发现 ${report.groupCount} 组重复文件（${report.duplicateFiles} 个文件），预计可释放 ${U.formatBytes(report.reclaimableBytes)} 空间`;
         keepNewBtn.classList.remove('hidden');
         keepOldBtn.classList.remove('hidden');
-        updateBulkBtn('dupBulkDeleteBtn', state.dupSelected);
+        updateDupActionBtns();
 
-        box.innerHTML = report.groups.map(g => {
+        box.innerHTML = report.groups.map((g, gIdx) => {
+            const inodeCounts = new Map();
+            (g.files || []).forEach(f => {
+                if (f.inodeKey) {
+                    inodeCounts.set(f.inodeKey, (inodeCounts.get(f.inodeKey) || 0) + 1);
+                }
+            });
+            const plan = buildHardlinkPlanForGroup(g, null);
+            const hlDisabled = !state.writable || plan.jobs.length === 0;
+            const hlTitle = !state.writable
+                ? '只读目录无法创建硬链接'
+                : (plan.jobs.length === 0 ? '组内文件不在同一存储卷，无法跨卷创建硬链接' : '将本组同卷副本硬链接到保留文件以释放空间');
+
             const rowsHtml = g.files.map(f => {
                 const checked = state.dupSelected.has(f.path);
                 const delDisabled = !state.writable ? 'disabled' : '';
+                const isAlreadyLinked = f.inodeKey && (inodeCounts.get(f.inodeKey) || 0) > 1;
+                const linkedBadge = isAlreadyLinked ? ' <span class="badge badge-ok" style="margin-left:4px;">已硬链接</span>' : '';
                 return `
                     <div class="dup-file-row">
                         <div class="dup-file-main">
                             <input type="checkbox" class="dup-cb" data-path="${U.escapeHtml(f.path)}" ${checked ? 'checked' : ''}>
                             <div style="min-width:0;flex:1;">
-                                <div><strong>${U.escapeHtml(f.name)}</strong> · <span style="color:var(--ink-muted)">修改于 ${U.formatTimeSec(f.mtime)}</span></div>
+                                <div><strong>${U.escapeHtml(f.name)}</strong>${linkedBadge} · <span style="color:var(--ink-muted)">修改于 ${U.formatTimeSec(f.mtime)}</span></div>
                                 <div class="dup-file-path" title="${U.escapeHtml(f.path)}">${U.escapeHtml(f.path)}</div>
                             </div>
                         </div>
@@ -1405,7 +1657,10 @@
                             <strong>单文件 ${U.formatBytes(g.size)}</strong> · ${g.count} 个副本 ·
                             <span style="color:var(--amber);font-weight:700;">可释放 ${U.formatBytes(g.reclaimableBytes)}</span>
                         </div>
-                        <span class="dup-hash">SHA256: ${U.escapeHtml(g.hash.slice(0, 16))}...</span>
+                        <div class="dup-group-head-right">
+                            <span class="dup-hash">SHA256: ${U.escapeHtml(g.hash.slice(0, 16))}...</span>
+                            <button class="btn btn-secondary btn-sm" data-hl-group="${gIdx}" ${hlDisabled ? 'disabled' : ''} title="${U.escapeHtml(hlTitle)}">硬链接本组</button>
+                        </div>
                     </div>
                     <div class="dup-files">${rowsHtml}</div>
                 </div>
@@ -1416,7 +1671,14 @@
             cb.onchange = () => {
                 if (cb.checked) state.dupSelected.add(cb.dataset.path);
                 else state.dupSelected.delete(cb.dataset.path);
-                updateBulkBtn('dupBulkDeleteBtn', state.dupSelected);
+                updateDupActionBtns();
+            };
+        });
+        box.querySelectorAll('[data-hl-group]').forEach(btn => {
+            btn.onclick = () => {
+                const idx = Number(btn.dataset.hlGroup);
+                const grp = state.dupReport && state.dupReport.groups && state.dupReport.groups[idx];
+                if (grp) confirmAndHardlinkGroups([grp], null);
             };
         });
         box.querySelectorAll('[data-smb-dir]').forEach(btn => {
@@ -2090,9 +2352,19 @@
             U.toast('当前扫描路径为只读挂载或无写入权限，无法删除文件', 'error');
             return;
         }
+        let desc = '文件将直接从 NAS 硬盘上物理移除，无法进入回收站恢复，请再次核对下方文件清单：';
+        if (state.view === 'duplicates' && state.dupReport && Array.isArray(state.dupReport.groups)) {
+            const delSet = new Set(paths);
+            const deletesWholeGroup = state.dupReport.groups.some(g =>
+                Array.isArray(g.files) && g.files.length > 0 && g.files.every(f => delSet.has(f.path))
+            );
+            if (deletesWholeGroup) {
+                desc = '⚠️ 警告：您勾选了至少一组重复文件的全部副本，删除后将不留任何备份且无法恢复！请再次核对下方文件清单：';
+            }
+        }
         const ok = await U.confirmDialog({
             title: `永久删除 ${paths.length} 个文件`,
-            desc: '文件将直接从 NAS 硬盘上物理移除，无法进入回收站恢复，请再次核对下方文件清单：',
+            desc,
             items: paths,
             okText: `确认永久删除 (${paths.length})`
         });
@@ -2413,6 +2685,16 @@
         document.getElementById('cancelDupProgBtn').onclick = cancelDuplicateCheck;
         document.getElementById('dupSelectKeepNewestBtn').onclick = () => autoSelectDuplicateStrategy('newest');
         document.getElementById('dupSelectKeepOldestBtn').onclick = () => autoSelectDuplicateStrategy('oldest');
+        document.getElementById('dupHardlinkAllBtn').onclick = () => {
+            if (state.dupReport && state.dupReport.groups) {
+                confirmAndHardlinkGroups(state.dupReport.groups, null);
+            }
+        };
+        document.getElementById('dupBulkHardlinkBtn').onclick = () => {
+            if (state.dupReport && state.dupReport.groups) {
+                confirmAndHardlinkGroups(state.dupReport.groups, state.dupSelected);
+            }
+        };
         document.getElementById('dupBulkDeleteBtn').onclick = () => confirmAndDelete(Array.from(state.dupSelected));
 
         // 冷数据

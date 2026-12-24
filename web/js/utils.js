@@ -111,7 +111,7 @@ window.SpaceUtils = (function() {
         }, 3200);
     }
 
-    function confirmDialog({ title, desc, items = [], okText = '确认永久删除' }) {
+    function confirmDialog({ title, desc, items = [], okText = '确认永久删除', okClass = 'btn-danger' }) {
         return new Promise(resolve => {
             const modal = document.getElementById('confirmModal');
             const titleEl = document.getElementById('confirmModalTitle');
@@ -123,6 +123,7 @@ window.SpaceUtils = (function() {
             titleEl.textContent = title || '确认操作';
             descEl.textContent = desc || '';
             okBtn.textContent = okText;
+            okBtn.className = 'btn ' + okClass;
 
             if (items.length > 0) {
                 listEl.classList.remove('hidden');
@@ -134,15 +135,19 @@ window.SpaceUtils = (function() {
                 listEl.innerHTML = '';
             }
 
+            const closeEls = Array.from(modal.querySelectorAll('[data-close-modal="confirmModal"]'));
+            const prevCloseHandlers = closeEls.map(el => el.onclick);
             const cleanup = (result) => {
                 modal.classList.add('hidden');
                 okBtn.onclick = null;
                 cancelBtn.onclick = null;
+                closeEls.forEach((el, idx) => { el.onclick = prevCloseHandlers[idx]; });
                 resolve(result);
             };
 
             okBtn.onclick = () => cleanup(true);
             cancelBtn.onclick = () => cleanup(false);
+            closeEls.forEach(el => { el.onclick = () => cleanup(false); });
             modal.classList.remove('hidden');
         });
     }

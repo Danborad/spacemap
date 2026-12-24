@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -440,5 +441,240 @@ func TestDuplicateManagerProgressAndCancel(t *testing.T) {
 	}
 	if final.Running {
 		t.Fatalf("expected DuplicateManager stopped after Cancel(), got %+v", final)
+	}
+}
+
+func TestHardlinkDuplicatesAtomicAndDBSync(t *testing.T) {
+	tmpRoot := t.TempDir()
+	dataDir := filepath.Join(tmpRoot, "_data")
+	scanRoot := filepath.Join(tmpRoot, "hlshare")
+	if err := os.MkdirAll(scanRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const fileSize = 512 * 1024
+	payload := make([]byte, fileSize)
+	for i := range payload {
+		payload[i] = byte((i * 31 + 7) % 251)
+	}
+
+	// A 为独立保留文件；B1、B2 共享同一 inode B（验证多链 inode 只有最后一个被替换时才计入释放字节）
+	fileA := filepath.Join(scanRoot, "file_a.bin")
+	fileB1 := filepath.Join(scanRoot, "file_b1.bin")
+	fileB2 := filepath.Join(scanRoot, "file_b2.bin")
+	if err := os.WriteFile(fileA, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileB1, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(fileB1, fileB2); err != nil {
+		t.Fatal(err)
+	}
+
+	// C1、C2 初始相同，但查重后模拟 C2 内容被外部修改，验证防误合并保护
+	payloadC := make([]byte, 256*1024)
+	for i := range payloadC {
+		payloadC[i] = byte((i * 19 + 3) % 239)
+	}
+	fileC1 := filepath.Join(scanRoot, "file_c1.bin")
+	fileC2 := filepath.Join(scanRoot, "file_c2.bin")
+	if err := os.WriteFile(fileC1, payloadC, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileC2, payloadC, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	database, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	scanMgr := scanner.NewManager(database)
+	scanID, err := scanMgr.ScanSync(context.Background(), scanRoot, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := scanner.FindDuplicates(context.Background(), database, scanID, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.GroupCount != 2 {
+		t.Fatalf("expected 2 duplicate groups, got %d", report.GroupCount)
+	}
+
+	var hashAB string
+	for _, g := range report.Groups {
+		if g.Size == fileSize {
+			hashAB = g.Hash
+		}
+	}
+
+	// 1. 替换 B1 -> A：此时 B2 仍持有旧 inode B，savedBytes 必须为 0
+	out1, err := scanner.HardlinkFile(context.Background(), database, scanID, fileA, fileB1, hashAB)
+	if err != nil {
+		t.Fatalf("HardlinkFile B1 failed: %v", err)
+	}
+	if out1.SavedBytes != 0 || out1.SkippedReason != "" {
+		t.Fatalf("expected savedBytes=0 when old inode still has 2 links, got %+v", out1)
+	}
+	if err := database.UpdateHardlinkedFileInScans(fileB1, out1.OldInodeKey, out1.InodeKey); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 替换 B2 -> A：此时旧 inode B 最后一条链被移除，savedBytes 必须等于 fileSize，unique_size 降低且 hardlink_saved 增加
+	recBefore, _ := database.GetScanByID(scanID)
+	out2, err := scanner.HardlinkFile(context.Background(), database, scanID, fileA, fileB2, hashAB)
+	if err != nil {
+		t.Fatalf("HardlinkFile B2 failed: %v", err)
+	}
+	if out2.SavedBytes != fileSize {
+		t.Fatalf("expected savedBytes=%d when last link removed, got %+v", fileSize, out2)
+	}
+	if err := database.UpdateHardlinkedFileInScans(fileB2, out2.OldInodeKey, out2.InodeKey); err != nil {
+		t.Fatal(err)
+	}
+
+	// 验证磁盘上三个文件共享同一 inode
+	infoA, _ := os.Lstat(fileA)
+	infoB1, _ := os.Lstat(fileB1)
+	infoB2, _ := os.Lstat(fileB2)
+	stA := infoA.Sys().(*syscall.Stat_t)
+	stB1 := infoB1.Sys().(*syscall.Stat_t)
+	stB2 := infoB2.Sys().(*syscall.Stat_t)
+	if stA.Ino != stB1.Ino || stA.Ino != stB2.Ino || stA.Nlink != 3 {
+		t.Fatalf("expected A/B1/B2 share same inode with nlink=3, got A=%d(%d) B1=%d B2=%d", stA.Ino, stA.Nlink, stB1.Ino, stB2.Ino)
+	}
+
+	recAfter, _ := database.GetScanByID(scanID)
+	if recAfter.TotalFiles != recBefore.TotalFiles || recAfter.TotalSize != recBefore.TotalSize {
+		t.Fatalf("expected totalFiles and totalSize unchanged, before=%+v after=%+v", recBefore, recAfter)
+	}
+	if recAfter.UniqueSize != recBefore.UniqueSize-fileSize || recAfter.HardlinkSaved != recBefore.HardlinkSaved+fileSize {
+		t.Fatalf("expected unique_size -%d and hardlink_saved +%d, before=%+v after=%+v", fileSize, fileSize, recBefore, recAfter)
+	}
+
+	// 3. 再次查重：A/B1/B2 组应不再作为重复组出现，只剩 C 组
+	report2, err := scanner.FindDuplicates(context.Background(), database, scanID, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report2.GroupCount != 1 {
+		t.Fatalf("expected only 1 remaining duplicate group (C), got %d", report2.GroupCount)
+	}
+
+	// 4. 重复对已硬链接的 B1 -> A 调用必须跳过
+	outSkip, err := scanner.HardlinkFile(context.Background(), database, scanID, fileA, fileB1, hashAB)
+	if err != nil || outSkip.SkippedReason == "" {
+		t.Fatalf("expected skipped reason for already hardlinked file, got out=%+v err=%v", outSkip, err)
+	}
+
+	// 5. 篡改 C2 首字节后调用 HardlinkFile 必须拒绝且保持 C2 修改后的内容完好无损
+	modified := append([]byte(nil), payloadC...)
+	modified[0] ^= 0xFF
+	if err := os.WriteFile(fileC2, modified, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scanner.HardlinkFile(context.Background(), database, scanID, fileC1, fileC2, ""); err == nil {
+		t.Fatalf("expected HardlinkFile to refuse modified target file")
+	}
+	gotC2, _ := os.ReadFile(fileC2)
+	if gotC2[0] != modified[0] {
+		t.Fatalf("expected modified C2 content preserved untouched")
+	}
+}
+
+func TestHardlinkSafetyGuards(t *testing.T) {
+	tmpRoot := t.TempDir()
+	dataDir := filepath.Join(tmpRoot, "_data")
+	scanRoot := filepath.Join(tmpRoot, "safe")
+	if err := os.MkdirAll(scanRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 中间字节篡改 + 伪造原始 mtime（首尾 64KB 完全一致！）必须被逐字节比对拦截
+	const midSize = 512 * 1024
+	midPayload := make([]byte, midSize)
+	for i := range midPayload {
+		midPayload[i] = byte((i * 23 + 17) % 251)
+	}
+	m1 := filepath.Join(scanRoot, "m1.bin")
+	m2 := filepath.Join(scanRoot, "m2.bin")
+	if err := os.WriteFile(m1, midPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m2, midPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m2OrigInfo, _ := os.Lstat(m2)
+	origMtime := m2OrigInfo.ModTime()
+
+	database, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	scanMgr := scanner.NewManager(database)
+	scanID, err := scanMgr.ScanSync(context.Background(), scanRoot, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := scanner.FindDuplicates(context.Background(), database, scanID, 1024)
+	if err != nil || rep.GroupCount != 1 {
+		t.Fatalf("expected 1 dup group, got %+v err=%v", rep, err)
+	}
+
+	midModified := append([]byte(nil), midPayload...)
+	midOffset := midSize / 2
+	midModified[midOffset] ^= 0xAA
+	if err := os.WriteFile(m2, midModified, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(m2, origMtime, origMtime); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := scanner.HardlinkFile(context.Background(), database, scanID, m1, m2, rep.Groups[0].Hash); err == nil {
+		t.Fatalf("expected HardlinkFile to refuse middle-byte tampered file even with identical mtime")
+	}
+	gotM2, _ := os.ReadFile(m2)
+	if gotM2[midOffset] != midModified[midOffset] {
+		t.Fatalf("expected middle-byte tampered m2 preserved intact")
+	}
+
+	// 2. 空文件跳过
+	e1 := filepath.Join(scanRoot, "empty1.bin")
+	e2 := filepath.Join(scanRoot, "empty2.bin")
+	if err := os.WriteFile(e1, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e2, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outEmpty, err := scanner.HardlinkFile(context.Background(), database, scanID, e1, e2, "")
+	if err != nil || outEmpty.SkippedReason == "" {
+		t.Fatalf("expected empty file skipped, got out=%+v err=%v", outEmpty, err)
+	}
+
+	// 3. 历史快照隔离：旧快照同路径但 inode_key 不同，UpdateHardlinkedFileInScans 不得修改旧快照
+	oldScanID, err := database.CreateScan(scanRoot, time.Now().Add(-time.Hour).UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Conn().Exec(
+		`INSERT INTO scan_files(scan_id, path, parent_path, name, ext, file_type, size, mtime, inode_key) VALUES(?,?,?,?,?,?,?,?,?)`,
+		oldScanID, m2, scanRoot, "m2.bin", "bin", "other", midSize, origMtime.Unix(), "99999:88888",
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.UpdateHardlinkedFileInScans(m2, "111:222", "111:333"); err != nil {
+		t.Fatal(err)
+	}
+	oldItem, err := database.GetScanFileByPath(oldScanID, m2)
+	if err != nil || oldItem == nil || oldItem.InodeKey != "99999:88888" {
+		t.Fatalf("expected unrelated historical scan inode untouched, got %+v err=%v", oldItem, err)
 	}
 }

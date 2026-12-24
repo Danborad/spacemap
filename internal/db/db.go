@@ -941,3 +941,105 @@ func (d *DB) UpdateFileHashes(fileID int64, partialHash, fullHash string) error 
 	_, err := d.conn.Exec(`UPDATE scan_files SET partial_hash = ?, full_hash = ? WHERE id = ?`, partialHash, fullHash, fileID)
 	return err
 }
+
+// GetScanFileByPath 查询指定扫描快照中某路径对应的文件记录。
+func (d *DB) GetScanFileByPath(scanID int64, filePath string) (*FileItem, error) {
+	var it FileItem
+	err := d.conn.QueryRow(`
+		SELECT id, path, parent_path, name, ext, file_type, size, mtime, inode_key, partial_hash, full_hash
+		FROM scan_files
+		WHERE scan_id = ? AND path = ?
+		LIMIT 1`, scanID, filePath).Scan(
+		&it.ID, &it.Path, &it.ParentPath, &it.Name, &it.Ext, &it.FileType, &it.Size, &it.Mtime, &it.InodeKey, &it.PartialHash, &it.FullHash,
+	)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &it, nil
+}
+
+// UpdateHardlinkedFileInScans 在目标文件被替换为硬链接后，同步更新匹配的扫描快照 inode_key 及 unique_size / hardlink_saved。
+// 传入 oldInodeKey 时仅更新旧 inode 一致的快照记录，避免误改历史快照中同路径的另一份文件。
+func (d *DB) UpdateHardlinkedFileInScans(targetPath, oldInodeKey, newInodeKey string) error {
+	if newInodeKey == "" || (oldInodeKey != "" && oldInodeKey == newInodeKey) {
+		return nil
+	}
+	var rows *sql.Rows
+	var err error
+	if oldInodeKey != "" {
+		rows, err = d.conn.Query(`SELECT id, scan_id, size, inode_key FROM scan_files WHERE path = ? AND inode_key = ?`, targetPath, oldInodeKey)
+	} else {
+		rows, err = d.conn.Query(`SELECT id, scan_id, size, inode_key FROM scan_files WHERE path = ?`, targetPath)
+	}
+	if err != nil {
+		return err
+	}
+	type hit struct {
+		id       int64
+		scanID   int64
+		size     int64
+		inodeKey string
+	}
+	var hits []hit
+	for rows.Next() {
+		var h hit
+		if rows.Scan(&h.id, &h.scanID, &h.size, &h.inodeKey) == nil {
+			hits = append(hits, h)
+		}
+	}
+	_ = rows.Close()
+
+	if len(hits) == 0 {
+		return nil
+	}
+
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	for _, h := range hits {
+		if h.inodeKey == newInodeKey {
+			continue
+		}
+		var oldRemaining int
+		if h.inodeKey != "" {
+			_ = tx.QueryRow(`SELECT COUNT(*) FROM scan_files WHERE scan_id = ? AND inode_key = ? AND id != ?`, h.scanID, h.inodeKey, h.id).Scan(&oldRemaining)
+		}
+		var newExisting int
+		_ = tx.QueryRow(`SELECT COUNT(*) FROM scan_files WHERE scan_id = ? AND inode_key = ? AND id != ?`, h.scanID, newInodeKey, h.id).Scan(&newExisting)
+
+		if _, err = tx.Exec(`UPDATE scan_files SET inode_key = ? WHERE id = ?`, newInodeKey, h.id); err != nil {
+			return err
+		}
+
+		if oldRemaining == 0 && newExisting > 0 {
+			if _, err = tx.Exec(`
+				UPDATE scans
+				SET unique_size = MAX(0, unique_size - ?),
+				    hardlink_saved = hardlink_saved + ?
+				WHERE id = ?`, h.size, h.size, h.scanID); err != nil {
+				return err
+			}
+		} else if oldRemaining > 0 && newExisting == 0 {
+			if _, err = tx.Exec(`
+				UPDATE scans
+				SET unique_size = unique_size + ?,
+				    hardlink_saved = MAX(0, hardlink_saved - ?)
+				WHERE id = ?`, h.size, h.size, h.scanID); err != nil {
+				return err
+			}
+		}
+	}
+
+	err = tx.Commit()
+	return err
+}

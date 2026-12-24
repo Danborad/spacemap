@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	"spacemap/internal/auth"
 	"spacemap/internal/config"
@@ -27,6 +28,7 @@ type Server struct {
 	dupMgr   *scanner.DuplicateManager
 	sched    *scheduler.Service
 	upd      *updater.Manager
+	fileOpMu sync.Mutex
 	handler  http.Handler
 }
 
@@ -76,9 +78,10 @@ func New(cfg *config.Config, database *db.DB, authMgr *auth.Manager, scanMgr *sc
 	mux.HandleFunc("POST /api/duplicates/cancel", s.handleDuplicatesCancel)
 	mux.HandleFunc("GET /api/scans/{id}/export", s.handleScanExport)
 
-	// 文件详情与安全删除
+	// 文件详情与安全删除/硬链接
 	mux.HandleFunc("GET /api/file/details", s.handleFileDetails)
 	mux.HandleFunc("POST /api/files/delete", s.handleDeleteFiles)
+	mux.HandleFunc("POST /api/files/hardlink", s.handleHardlinkFiles)
 
 	// 在线检查更新、下载套件包与热重启升级
 	mux.HandleFunc("GET /api/update/status", s.handleUpdateStatus)
