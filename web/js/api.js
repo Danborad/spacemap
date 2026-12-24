@@ -101,9 +101,9 @@ window.SpaceAPI = (function() {
             method: 'POST',
             body: JSON.stringify({ minSize })
         }),
-        startDuplicates: (id, minSize) => request(`/api/scans/${id}/duplicates/start`, {
+        startDuplicates: (id, minSize, mode = 'full') => request(`/api/scans/${id}/duplicates/start`, {
             method: 'POST',
-            body: JSON.stringify({ minSize })
+            body: JSON.stringify({ minSize, mode })
         }),
         duplicatesStatus: () => request('/api/duplicates/status'),
         cancelDuplicates: () => request('/api/duplicates/cancel', {

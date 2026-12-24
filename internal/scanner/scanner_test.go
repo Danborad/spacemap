@@ -678,3 +678,209 @@ func TestHardlinkSafetyGuards(t *testing.T) {
 		t.Fatalf("expected unrelated historical scan inode untouched, got %+v err=%v", oldItem, err)
 	}
 }
+
+func TestFastFullHashDeterminismAndCancel(t *testing.T) {
+	tmpRoot := t.TempDir()
+	dataDir := filepath.Join(tmpRoot, "_data")
+	scanRoot := filepath.Join(tmpRoot, "b2tshare")
+	if err := os.MkdirAll(scanRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 构造 > 9 MiB 文件，跨越多个 4 MiB 并发分块
+	const sz = 9*1024*1024 + 12345
+	buf := make([]byte, sz)
+	for i := range buf {
+		buf[i] = byte((i * 19 + 3) % 251)
+	}
+	f1 := filepath.Join(scanRoot, "a.bin")
+	f2 := filepath.Join(scanRoot, "b.bin")
+	f3 := filepath.Join(scanRoot, "c_diff.bin")
+	if err := os.WriteFile(f1, buf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f2, buf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bufDiff := append([]byte(nil), buf...)
+	bufDiff[5*1024*1024+777] ^= 0x01 // 修改第 2 个分块内的单字节
+	if err := os.WriteFile(f3, bufDiff, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	database, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	scanMgr := scanner.NewManager(database)
+	scanID, err := scanMgr.ScanSync(context.Background(), scanRoot, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := scanner.FindDuplicatesWithOptions(context.Background(), database, scanID, 1024, scanner.DuplicateModeFull, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.GroupCount != 1 || rep.DuplicateFiles != 2 {
+		t.Fatalf("expected only a/b matched and c_diff excluded, got %+v", rep)
+	}
+	if !strings.HasPrefix(rep.Groups[0].Hash, "b2t:") || !scanner.IsFullContentHash(rep.Groups[0].Hash) {
+		t.Fatalf("expected b2t: hash prefix, got %q", rep.Groups[0].Hash)
+	}
+
+	// 验证立即取消
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := scanner.FindDuplicatesWithOptions(ctx, database, scanID, 1024, scanner.DuplicateModeFull, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestDuplicateFastModeAndHardlinkAutoFullVerify(t *testing.T) {
+	tmpRoot := t.TempDir()
+	dataDir := filepath.Join(tmpRoot, "_data")
+	scanRoot := filepath.Join(tmpRoot, "fastshare")
+	if err := os.MkdirAll(scanRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 构造 2 MiB 真实重复对（a, b）与仅改写未采样区域的伪造对（x, y）
+	const sz = 2 * 1024 * 1024
+	buf := make([]byte, sz)
+	for i := range buf {
+		buf[i] = byte((i * 41 + 9) % 253)
+	}
+	a := filepath.Join(scanRoot, "dup_a.bin")
+	b := filepath.Join(scanRoot, "dup_b.bin")
+	x := filepath.Join(scanRoot, "fake_x.bin")
+	y := filepath.Join(scanRoot, "fake_y.bin")
+	if err := os.WriteFile(a, buf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(b, buf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(x, buf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fakeBuf := append([]byte(nil), buf...)
+	// 落在两个 64KB 采样点之间的未采样字节（16 点间距约 135KB，偏移 96KB 未必采样）
+	fakeBuf[96*1024] ^= 0x55
+	if err := os.WriteFile(y, fakeBuf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	database, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	scanMgr := scanner.NewManager(database)
+	scanID, err := scanMgr.ScanSync(context.Background(), scanRoot, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := scanner.FindDuplicatesWithOptions(context.Background(), database, scanID, 1024, scanner.DuplicateModeFast, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Mode != scanner.DuplicateModeFast || rep.GroupCount < 1 {
+		t.Fatalf("expected fast mode duplicate group(s), got %+v", rep)
+	}
+	if !strings.HasPrefix(rep.Groups[0].Hash, "fast:") || !scanner.IsValidDuplicateHash(rep.Groups[0].Hash) {
+		t.Fatalf("expected fast: prefix hash, got %q", rep.Groups[0].Hash)
+	}
+
+	// 即使传入 fast: 指纹，HardlinkFile 对 fake_x vs fake_y 也必须拒绝！
+	if _, err := scanner.HardlinkFile(context.Background(), database, scanID, x, y, rep.Groups[0].Hash); err == nil {
+		t.Fatalf("expected HardlinkFile to refuse non-identical pair even with fast: hash")
+	}
+	gotY, _ := os.ReadFile(y)
+	if gotY[96*1024] != fakeBuf[96*1024] {
+		t.Fatalf("expected fake_y untouched")
+	}
+
+	// 对真实重复对 dup_a vs dup_b 必须成功硬链接
+	out, err := scanner.HardlinkFile(context.Background(), database, scanID, a, b, rep.Groups[0].Hash)
+	if err != nil || out.SavedBytes != sz {
+		t.Fatalf("expected hardlink success for genuine fast-matched pair, got out=%+v err=%v", out, err)
+	}
+}
+
+func TestDuplicatePersistentCacheAndPartialOnCancel(t *testing.T) {
+	tmpRoot := t.TempDir()
+	dataDir := filepath.Join(tmpRoot, "_data")
+	scanRoot := filepath.Join(tmpRoot, "cacheshare")
+	if err := os.MkdirAll(scanRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 两组文件：g1 较大先被处理；g2 较小在之后处理
+	bigBuf := make([]byte, 2*1024*1024)
+	smallBuf := make([]byte, 1*1024*1024)
+	for i := range bigBuf {
+		bigBuf[i] = byte((i * 7 + 1) % 251)
+	}
+	for i := range smallBuf {
+		smallBuf[i] = byte((i * 11 + 5) % 239)
+	}
+	for _, pair := range []struct {
+		name string
+		data []byte
+	}{
+		{"g1_a.bin", bigBuf},
+		{"g1_b.bin", bigBuf},
+		{"g2_a.bin", smallBuf},
+		{"g2_b.bin", smallBuf},
+	} {
+		if err := os.WriteFile(filepath.Join(scanRoot, pair.name), pair.data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	database, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	scanMgr := scanner.NewManager(database)
+	scanID1, err := scanMgr.ScanSync(context.Background(), scanRoot, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 首次运行写入 file_hash_cache，确认在发现第 1 组后取消能返回 Partial 报告
+	ctx, cancel := context.WithCancel(context.Background())
+	partialRep, err := scanner.FindDuplicatesWithOptions(ctx, database, scanID1, 1024, scanner.DuplicateModeFull, func(p scanner.DuplicateProgress) {
+		if p.Stage == "full_hash" && p.GroupsFound >= 1 {
+			cancel()
+		}
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if partialRep == nil || !partialRep.Partial || partialRep.GroupCount < 1 {
+		t.Fatalf("expected partial report preserving found group(s), got %+v", partialRep)
+	}
+
+	// 2. 新建第 2 次扫描快照，应直接命中跨扫描 file_hash_cache
+	scanID2, err := scanMgr.ScanSync(context.Background(), scanRoot, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep2, err := scanner.FindDuplicatesWithOptions(context.Background(), database, scanID2, 1024, scanner.DuplicateModeFull, nil)
+	if err != nil || rep2.GroupCount != 2 {
+		t.Fatalf("expected 2 groups on second scan, got %+v err=%v", rep2, err)
+	}
+	var cacheCount int
+	_ = database.Conn().QueryRow(`SELECT COUNT(*) FROM file_hash_cache WHERE algo = 'b2t'`).Scan(&cacheCount)
+	if cacheCount != 4 {
+		t.Fatalf("expected 4 persistent b2t cache entries, got %d", cacheCount)
+	}
+}

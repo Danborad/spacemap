@@ -180,6 +180,15 @@ func (d *DB) migrateSchema() error {
 		`CREATE INDEX IF NOT EXISTS idx_files_scan_mtime ON scan_files(scan_id, mtime ASC);`,
 		`CREATE INDEX IF NOT EXISTS idx_files_scan_type ON scan_files(scan_id, file_type);`,
 		`CREATE INDEX IF NOT EXISTS idx_files_scan_path ON scan_files(scan_id, path);`,
+		`CREATE TABLE IF NOT EXISTS file_hash_cache (
+			inode_key TEXT NOT NULL,
+			size INTEGER NOT NULL,
+			mtime INTEGER NOT NULL,
+			algo TEXT NOT NULL,
+			hash TEXT NOT NULL,
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (inode_key, size, mtime, algo)
+		);`,
 	}
 	for _, s := range stmts {
 		if _, err := d.conn.Exec(s); err != nil {
@@ -939,6 +948,35 @@ func (d *DB) GetDuplicateSizeCandidates(scanID int64, minSize int64) ([]FileItem
 // UpdateFileHashes 缓存计算出的局部与全量哈希。
 func (d *DB) UpdateFileHashes(fileID int64, partialHash, fullHash string) error {
 	_, err := d.conn.Exec(`UPDATE scan_files SET partial_hash = ?, full_hash = ? WHERE id = ?`, partialHash, fullHash, fileID)
+	return err
+}
+
+// GetCachedFileHash 查询跨扫描持久哈希缓存（按 inode_key + size + mtime + algo 精确匹配）。
+func (d *DB) GetCachedFileHash(inodeKey string, size, mtime int64, algo string) (string, error) {
+	if inodeKey == "" || algo == "" {
+		return "", nil
+	}
+	var hash string
+	err := d.conn.QueryRow(
+		`SELECT hash FROM file_hash_cache WHERE inode_key = ? AND size = ? AND mtime = ? AND algo = ? LIMIT 1`,
+		inodeKey, size, mtime, algo,
+	).Scan(&hash)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return hash, err
+}
+
+// SaveCachedFileHash 写入或更新跨扫描持久哈希缓存。
+func (d *DB) SaveCachedFileHash(inodeKey string, size, mtime int64, algo, hash string) error {
+	if inodeKey == "" || algo == "" || hash == "" {
+		return nil
+	}
+	_, err := d.conn.Exec(
+		`INSERT INTO file_hash_cache(inode_key, size, mtime, algo, hash, updated_at) VALUES(?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(inode_key, size, mtime, algo) DO UPDATE SET hash = excluded.hash, updated_at = excluded.updated_at`,
+		inodeKey, size, mtime, algo, hash, time.Now().UnixMilli(),
+	)
 	return err
 }
 

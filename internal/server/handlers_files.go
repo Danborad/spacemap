@@ -57,20 +57,6 @@ func rejectLeafSymlink(rawPath string) error {
 	return nil
 }
 
-func isValidSHA256Hex(h string) bool {
-	if len(h) != 64 {
-		return false
-	}
-	for i := 0; i < len(h); i++ {
-		c := h[i]
-		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-		if !isHex {
-			return false
-		}
-	}
-	return true
-}
-
 func (s *Server) handleDeleteFiles(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Paths []string `json:"paths"`
@@ -161,11 +147,11 @@ func (s *Server) handleHardlinkFiles(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		hashHex := strings.TrimSpace(grp.Hash)
-		if !isValidSHA256Hex(hashHex) {
+		if !scanner.IsValidDuplicateHash(hashHex) {
 			for _, rawTarget := range grp.Targets {
 				failed = append(failed, scanner.HardlinkFailedItem{
 					Path:  rawTarget,
-					Error: "缺少有效的 SHA-256 校验值，请先完成精确查重后再硬链接",
+					Error: "缺少有效的查重指纹，请先完成查重后再硬链接",
 				})
 			}
 			continue

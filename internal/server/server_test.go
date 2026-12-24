@@ -104,7 +104,7 @@ func TestDuplicateAsyncEndpoints(t *testing.T) {
 	defer database.Close()
 
 	cfg := &config.Config{
-		Version:  "2.5.2",
+		Version:  "2.5.3",
 		DataDir:  dataDir,
 		Platform: config.PlatformDocker,
 	}
@@ -119,8 +119,8 @@ func TestDuplicateAsyncEndpoints(t *testing.T) {
 		t.Fatalf("ScanSync failed: %v", err)
 	}
 
-	// 1. 启动异步查重
-	startReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/scans/%d/duplicates/start", scanID), bytes.NewBufferString(`{"minSize":1024}`))
+	// 1. 启动异步查重（fast 模式）
+	startReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/scans/%d/duplicates/start", scanID), bytes.NewBufferString(`{"minSize":1024,"mode":"fast"}`))
 	startReq.Header.Set("Content-Type", "application/json")
 	startRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(startRec, startReq)
@@ -206,7 +206,7 @@ func TestHardlinkFilesEndpoint(t *testing.T) {
 
 	t.Setenv("SCAN_PATHS", scanRoot)
 	cfg := &config.Config{
-		Version:  "2.5.2",
+		Version:  "2.5.3",
 		DataDir:  dataDir,
 		Platform: config.PlatformDocker,
 	}

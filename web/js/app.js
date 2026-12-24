@@ -1214,6 +1214,7 @@
         const cancelTopBtn = document.getElementById('cancelDupCheckBtn');
         const cancelProgBtn = document.getElementById('cancelDupProgBtn');
         const minSizeSel = document.getElementById('dupMinSizeSelect');
+        const modeSel = document.getElementById('dupModeSelect');
         const banner = document.getElementById('dupProgressBanner');
         const stageEl = document.getElementById('dupProgStage');
         const pctEl = document.getElementById('dupProgPct');
@@ -1235,6 +1236,7 @@
                 runBtn.textContent = '查重中...';
             }
             if (minSizeSel) minSizeSel.disabled = true;
+            if (modeSel) modeSel.disabled = true;
             if (stageEl) stageEl.textContent = snap.stageLabel || '正在查重...';
             if (pctEl) pctEl.textContent = `${pct.toFixed(1)}%`;
             if (barEl) barEl.style.width = `${pct.toFixed(1)}%`;
@@ -1247,13 +1249,18 @@
                     const bytesInfo = snap.totalBytes > 0
                         ? ` · 已校验 ${U.formatBytes(snap.processedBytes || 0)} / ${U.formatBytes(snap.totalBytes)}`
                         : '';
+                    const speedInfo = snap.speedBytesPerSec > 0 ? ` · ${U.formatBytes(snap.speedBytesPerSec)}/s` : '';
+                    const etaInfo = snap.etaMs > 0 ? ` · 预计剩余 ${U.formatDuration(snap.etaMs)}` : '';
                     const foundInfo = snap.groupsFound > 0 ? ` · 已发现 ${snap.groupsFound} 组` : '';
-                    statsEl.textContent = `文件 ${Number(snap.fullHashDone || 0).toLocaleString()} / ${Number(snap.fullHashTotal || 0).toLocaleString()}${bytesInfo}${foundInfo} · 耗时 ${elapsed}`;
+                    statsEl.textContent = `文件 ${Number(snap.fullHashDone || 0).toLocaleString()} / ${Number(snap.fullHashTotal || 0).toLocaleString()}${bytesInfo}${speedInfo}${etaInfo}${foundInfo} · 耗时 ${elapsed}`;
                 } else if (snap.stage === 'aggregating') {
                     statsEl.textContent = `正在整理重复分组 · 已发现 ${Number(snap.groupsFound || 0).toLocaleString()} 组 · 耗时 ${elapsed}`;
                 } else {
                     statsEl.textContent = `正在筛选同大小候选文件... · 耗时 ${elapsed}`;
                 }
+            }
+            if (summaryEl && snap.mode === 'full' && snap.stage === 'full_hash' && Number(snap.totalBytes) > 50 * 1024 * 1024 * 1024) {
+                summaryEl.textContent = '提示：待全量校验数据超过 50 GB，如需秒级预览可点「停止查重」后切换「极速多点校验」（硬链接前仍会自动全量复核）。';
             }
             if (pathEl) pathEl.textContent = snap.currentPath || '';
             if (navBadge) {
@@ -1277,9 +1284,10 @@
         }
         if (runBtn) {
             runBtn.disabled = false;
-            runBtn.textContent = '开始查重 (SHA-256)';
+            runBtn.textContent = '开始查重';
         }
         if (minSizeSel) minSizeSel.disabled = false;
+        if (modeSel) modeSel.disabled = false;
 
         if (state.wasDupScanning) {
             state.wasDupScanning = false;
@@ -1300,11 +1308,19 @@
                     U.toast('后台查重已完成（对应另一快照），切换回该存储卷后可查看', 'info');
                 }
             } else if (snap && snap.status === 'cancelled') {
-                restoreDupNavBadge();
-                if (summaryEl) {
-                    summaryEl.textContent = snap.message || '已停止重复文件扫描（已完成文件的哈希缓存已保留，下次查重将自动跳过）。';
+                if (snap.report && snap.report.groupCount > 0 && snap.scanId === state.currentScanId) {
+                    state.dupReport = snap.report;
+                    state.dupSelected.clear();
+                    renderDuplicates(snap.report);
+                    updatePageHeader();
+                    U.toast(`已停止查重，保留已确认的 ${snap.report.groupCount} 组重复文件`, 'info');
+                } else {
+                    restoreDupNavBadge();
+                    if (summaryEl) {
+                        summaryEl.textContent = snap.message || '已停止重复文件扫描（已完成文件的哈希缓存已保留，下次查重将自动跳过）。';
+                    }
+                    U.toast('已停止重复文件扫描', 'info');
                 }
-                U.toast('已停止重复文件扫描', 'info');
             } else if (snap && snap.status === 'failed') {
                 restoreDupNavBadge();
                 U.toast('查重失败: ' + (snap.message || '未知错误'), 'error');
@@ -1319,8 +1335,9 @@
     async function runDuplicateCheck() {
         if (!state.currentScanId) return;
         const minSize = Number(document.getElementById('dupMinSizeSelect').value || 1048576);
+        const mode = document.getElementById('dupModeSelect')?.value || 'full';
         try {
-            const snap = await API.startDuplicates(state.currentScanId, minSize);
+            const snap = await API.startDuplicates(state.currentScanId, minSize, mode);
             handleDuplicateStatus(snap);
             ensureDupPolling();
         } catch (err) {
@@ -1393,6 +1410,7 @@
         if (hlAllBtn) {
             const hasGroups = !!(state.dupReport && state.dupReport.groupCount > 0);
             hlAllBtn.classList.toggle('hidden', !hasGroups || !state.writable);
+            hlAllBtn.textContent = (state.dupReport && state.dupReport.mode === 'fast') ? '全量复核并全部硬链接' : '一键全部硬链接';
         }
     }
 
@@ -1495,9 +1513,12 @@
         }
 
         const crossHint = skippedCrossDev > 0 ? `（另有 ${skippedCrossDev} 个跨卷文件已自动跳过）` : '';
+        const fastVerifyHint = (state.dupReport && state.dupReport.mode === 'fast')
+            ? '由于当前来自极速 16 点采样，执行前将自动对目标文件进行全量 BLAKE2b 复核，仅在 100% 一致时才会硬链接。'
+            : '';
         const ok = await U.confirmDialog({
             title: `硬链接合并 ${targetCount} 个重复副本`,
-            desc: `将使用同目录临时硬链接并原子替换，预计可节省约 ${U.formatBytes(estimatedSaved)} 物理空间${crossHint}。注意：硬链接共享同一份磁盘数据，后续修改任一路径的文件内容会同步影响其他链接副本，但删除其中某个路径不会影响其余副本。`,
+            desc: `将使用同目录临时硬链接并原子替换，预计可节省约 ${U.formatBytes(estimatedSaved)} 物理空间${crossHint}。${fastVerifyHint}注意：硬链接共享同一份磁盘数据，后续修改任一路径的文件内容会同步影响其他链接副本，但删除其中某个路径不会影响其余副本。`,
             items: previewItems,
             okText: `确认硬链接 (${targetCount})`,
             okClass: 'btn-neon'
@@ -1607,12 +1628,23 @@
             return;
         }
 
+        const isFastMode = report.mode === 'fast';
+        const modeNote = isFastMode ? ' · 当前为 16 点极速采样结果（硬链接前会自动全量复核）' : '';
+        const partialNote = report.partial ? ' · 部分结果（已手动停止）' : '';
         countBadge.textContent = String(report.groupCount);
         countBadge.classList.remove('hidden');
-        summary.textContent = `共发现 ${report.groupCount} 组重复文件（${report.duplicateFiles} 个文件），预计可释放 ${U.formatBytes(report.reclaimableBytes)} 空间`;
+        summary.textContent = `共发现 ${report.groupCount} 组重复文件（${report.duplicateFiles} 个文件），预计可释放 ${U.formatBytes(report.reclaimableBytes)} 空间${modeNote}${partialNote}`;
         keepNewBtn.classList.remove('hidden');
         keepOldBtn.classList.remove('hidden');
         updateDupActionBtns();
+
+        const formatDupHashLabel = (h) => {
+            const s = String(h || '');
+            if (s.startsWith('b2t:')) return `BLAKE2b: ${s.slice(4, 20)}...`;
+            if (s.startsWith('fast:')) return `采样指纹: ${s.slice(5, 21)}...`;
+            return `SHA256: ${s.slice(0, 16)}...`;
+        };
+        const groupHlBtnText = isFastMode ? '全量复核并硬链接' : '硬链接本组';
 
         box.innerHTML = report.groups.map((g, gIdx) => {
             const inodeCounts = new Map();
@@ -1658,8 +1690,8 @@
                             <span style="color:var(--amber);font-weight:700;">可释放 ${U.formatBytes(g.reclaimableBytes)}</span>
                         </div>
                         <div class="dup-group-head-right">
-                            <span class="dup-hash">SHA256: ${U.escapeHtml(g.hash.slice(0, 16))}...</span>
-                            <button class="btn btn-secondary btn-sm" data-hl-group="${gIdx}" ${hlDisabled ? 'disabled' : ''} title="${U.escapeHtml(hlTitle)}">硬链接本组</button>
+                            <span class="dup-hash">${U.escapeHtml(formatDupHashLabel(g.hash))}</span>
+                            <button class="btn btn-secondary btn-sm" data-hl-group="${gIdx}" ${hlDisabled ? 'disabled' : ''} title="${U.escapeHtml(hlTitle)}">${groupHlBtnText}</button>
                         </div>
                     </div>
                     <div class="dup-files">${rowsHtml}</div>
@@ -2360,6 +2392,8 @@
             );
             if (deletesWholeGroup) {
                 desc = '⚠️ 警告：您勾选了至少一组重复文件的全部副本，删除后将不留任何备份且无法恢复！请再次核对下方文件清单：';
+            } else if (state.dupReport.mode === 'fast') {
+                desc = '⚠️ 提示：当前结果来自「极速 16 点采样」，尚未执行全量字节校验。若要确保零误删，建议先点「全量复核并硬链接」或切换「全量严格校验」模式。' + desc;
             }
         }
         const ok = await U.confirmDialog({

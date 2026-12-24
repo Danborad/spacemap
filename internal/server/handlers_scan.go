@@ -360,14 +360,15 @@ func (s *Server) handleScanDuplicatesStart(w http.ResponseWriter, r *http.Reques
 	}
 
 	var body struct {
-		MinSize int64 `json:"minSize"`
+		MinSize int64  `json:"minSize"`
+		Mode    string `json:"mode"`
 	}
 	_ = decodeJSONBody(r, &body)
 	if body.MinSize <= 0 {
 		body.MinSize = 1024 * 1024 // 默认 1MB
 	}
 
-	snap, err := s.dupMgr.StartAsync(scanID, body.MinSize)
+	snap, err := s.dupMgr.StartAsyncWithMode(scanID, body.MinSize, body.Mode)
 	if err != nil {
 		writeJSONError(w, http.StatusConflict, err.Error())
 		return
