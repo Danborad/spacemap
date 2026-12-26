@@ -19,7 +19,25 @@ cp "${BIN_PATH}" "${DATA_STAGE}/spacemap"
 chmod 0755 "${DATA_STAGE}/spacemap"
 cp "${SCRIPT_DIR}/shared/spacemap.sh" "${DATA_STAGE}/spacemap.sh"
 chmod 0755 "${DATA_STAGE}/spacemap.sh"
+# QDK 将图标保存在安装目录，供固件更新或重启后重新生成桌面图标。
+cp "${SCRIPT_DIR}/shared/install-icons.sh" "${DATA_STAGE}/install-icons.sh"
+chmod 0755 "${DATA_STAGE}/install-icons.sh"
+for suffix in "" _80 _gray; do
+    cp "${ICONS_DIR}/spacemap${suffix}.gif" "${DATA_STAGE}/.qpkg_icon${suffix}.gif"
+    chmod 0644 "${DATA_STAGE}/.qpkg_icon${suffix}.gif"
+done
 tar -czf "${WORK_DIR}/data.tar.gz" -C "${DATA_STAGE}" .
+
+# 从实际载荷验证图标可独立恢复，不能依赖安装完成后即删除的控制包。
+ICON_TEST="${WORK_DIR}/icon-test"
+mkdir -p "${ICON_TEST}/images"
+tar -xzf "${WORK_DIR}/data.tar.gz" -C "${ICON_TEST}" \
+    ./install-icons.sh ./.qpkg_icon.gif ./.qpkg_icon_80.gif ./.qpkg_icon_gray.gif
+echo placeholder > "${ICON_TEST}/images/SpaceMap.gif"
+/bin/sh "${ICON_TEST}/install-icons.sh" "${ICON_TEST}/images"
+for suffix in "" _80 _gray; do
+    cmp "${ICONS_DIR}/spacemap${suffix}.gif" "${ICON_TEST}/images/SpaceMap${suffix}.gif"
+done
 
 # 2. 构建 control.tar.gz 并用非压缩 tar 包装为 control.tar（QTS 标准格式）
 CTRL_STAGE="${WORK_DIR}/ctrl_stage"
@@ -28,9 +46,6 @@ sed -e "s/__VERSION__/${VERSION}/g" -e "s/__QPKG_ARCH__/${ARCH}/g" \
     "${SCRIPT_DIR}/qpkg.cfg.tmpl" > "${CTRL_STAGE}/qpkg.cfg"
 cp "${SCRIPT_DIR}/qinstall.sh" "${CTRL_STAGE}/qinstall.sh"
 chmod 0755 "${CTRL_STAGE}/qinstall.sh"
-cp "${ICONS_DIR}/spacemap.gif" "${CTRL_STAGE}/SpaceMap.gif"
-cp "${ICONS_DIR}/spacemap_80.gif" "${CTRL_STAGE}/SpaceMap_80.gif"
-cp "${ICONS_DIR}/spacemap_gray.gif" "${CTRL_STAGE}/SpaceMap_gray.gif"
 
 tar -czf "${WORK_DIR}/control.tar.gz" -C "${CTRL_STAGE}" .
 tar -cf "${WORK_DIR}/control.tar" -C "${WORK_DIR}" control.tar.gz

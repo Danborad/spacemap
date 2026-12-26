@@ -32,6 +32,8 @@ case "$1" in
             echo "$QPKG_NAME is disabled."
             exit 0
         fi
+        # 固件更新可能重置桌面图标目录。图标恢复失败不应阻止服务启动。
+        /bin/sh "${QPKG_ROOT}/install-icons.sh" /home/httpd/RSS/images || echo "SpaceMap: unable to refresh desktop icons" >&2
         if is_running; then
             echo "$QPKG_NAME is already running."
             exit 0

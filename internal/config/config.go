@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-const DefaultVersion = "2.5.5"
+const DefaultVersion = "2.5.6"
 
 // PlatformType 标识当前运行环境类型。
 type PlatformType string

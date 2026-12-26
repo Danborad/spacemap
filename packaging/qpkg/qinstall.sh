@@ -89,11 +89,7 @@ set_progress 2
 
 # 写入图标
 WEB_RSS_IMG="/home/httpd/RSS/images"
-if [ -d "${WEB_RSS_IMG}" ]; then
-    cp -f "${SELF_DIR}/${QPKG_NAME}.gif" "${WEB_RSS_IMG}/${QPKG_NAME}.gif" 2>/dev/null || true
-    cp -f "${SELF_DIR}/${QPKG_NAME}_80.gif" "${WEB_RSS_IMG}/${QPKG_NAME}_80.gif" 2>/dev/null || true
-    cp -f "${SELF_DIR}/${QPKG_NAME}_gray.gif" "${WEB_RSS_IMG}/${QPKG_NAME}_gray.gif" 2>/dev/null || true
-fi
+/bin/sh "${QPKG_DIR}/install-icons.sh" "${WEB_RSS_IMG}" || echo "SpaceMap: unable to publish desktop icons" >&2
 
 # 注册服务自启与关机脚本
 ln -sf "${QPKG_DIR}/spacemap.sh" "/etc/init.d/spacemap.sh" 2>/dev/null || true
