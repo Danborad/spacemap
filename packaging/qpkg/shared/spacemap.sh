@@ -17,9 +17,10 @@ chmod +x "${APP_BIN}" 2>/dev/null || true
 is_running() {
     if [ -f "$PID_FILE" ]; then
         PID=$(cat "$PID_FILE" 2>/dev/null)
-        if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
-            return 0
-        fi
+        case "$PID" in ''|*[!0-9]*|0|1) return 1 ;; esac
+        kill -0 "$PID" 2>/dev/null || return 1
+        # A stale PID can belong to a different service after a reboot.
+        [ "/proc/$PID/exe" -ef "$APP_BIN" ] && return 0
     fi
     return 1
 }
@@ -37,6 +38,10 @@ case "$1" in
         fi
         export PORT=7080
         export DATA_DIR="${QPKG_ROOT}/data"
+        # SQLite sorts can exceed the QTS system volume during an upgrade.
+        # Set this before exec so the embedded SQLite runtime inherits it.
+        export SQLITE_TMPDIR="${DATA_DIR}/sqlite-tmp"
+        (umask 077 && mkdir -p "$SQLITE_TMPDIR") || exit 1
         if command -v nohup >/dev/null 2>&1; then
             nohup "${APP_BIN}" >> "${LOG_FILE}" 2>&1 </dev/null &
             APP_PID=$!
@@ -49,7 +54,8 @@ case "$1" in
         fi
         echo "${APP_PID}" > "${PID_FILE}"
         sleep 1
-        if ! kill -0 "${APP_PID}" 2>/dev/null; then
+        if ! is_running; then
+            rm -f "$PID_FILE"
             LAST_ERR=$(tail -n 1 "${LOG_FILE}" 2>/dev/null || echo "process exited")
             [ -x /sbin/log_tool ] && /sbin/log_tool -t2 -uSystem -p127.0.0.1 -mlocalhost -a "[SpaceMap] Failed to start on port 7080: ${LAST_ERR}" 2>/dev/null || true
             exit 1
@@ -60,7 +66,7 @@ case "$1" in
             PID=$(cat "$PID_FILE")
             kill "$PID" 2>/dev/null || true
             sleep 1
-            if kill -0 "$PID" 2>/dev/null; then
+            if is_running; then
                 kill -9 "$PID" 2>/dev/null || true
             fi
         fi

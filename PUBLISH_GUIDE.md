@@ -4,10 +4,10 @@
 
 ## 版本准备
 
-同步更新 `VERSION`、`internal/config/config.go` 的 `DefaultVersion` 和 `web/index.html` 的版本徽标、CSS 与 JS 查询参数。以 2.5.4 为例，在发布前运行以下检查。
+同步更新 `VERSION`、`internal/config/config.go` 的 `DefaultVersion` 和 `web/index.html` 的版本徽标、CSS 与 JS 查询参数。以 2.5.5 为例，在发布前运行以下检查。
 
 ```bash
-GITHUB_REF=refs/tags/v2.5.4 ./scripts/check-version.sh
+GITHUB_REF=refs/tags/v2.5.5 ./scripts/check-version.sh
 go test ./...
 ```
 

@@ -45,6 +45,14 @@ get_qpkg_base() {
 
 QPKG_INSTALL_ROOT="$(get_qpkg_base)"
 QPKG_DIR="${QPKG_INSTALL_ROOT}/${QPKG_NAME}"
+# Keep an existing install on its selected volume when App Center supplies
+# a different staging directory during an upgrade.
+if [ -x /sbin/getcfg ]; then
+    OLD_DIR=$(/sbin/getcfg "$QPKG_NAME" Install_Path -f "$QPKG_CONF" 2>/dev/null)
+    if [ -n "$OLD_DIR" ] && [ -x "$OLD_DIR/spacemap.sh" ] && [ -d "$OLD_DIR/data" ]; then
+        QPKG_DIR="$OLD_DIR"
+    fi
+fi
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 . "${SELF_DIR}/qpkg.cfg"
@@ -52,7 +60,16 @@ SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # 如果已有旧版本正在运行，先优雅停止
 if [ -x "${QPKG_DIR}/spacemap.sh" ]; then
-    "${QPKG_DIR}/spacemap.sh" stop 2>/dev/null || true
+    # Legacy stop scripts trust the PID file even after a failed launch.
+    OLD_PID=$(cat "${QPKG_DIR}/data/spacemap.pid" 2>/dev/null)
+    case "$OLD_PID" in
+        ''|*[!0-9]*|0|1) ;;
+        *)
+            if [ "/proc/$OLD_PID/exe" -ef "${QPKG_DIR}/spacemap" ]; then
+                "${QPKG_DIR}/spacemap.sh" stop || fail_install "Failed to stop SpaceMap"
+            fi
+            ;;
+    esac
 fi
 
 set_progress 1
@@ -126,7 +143,7 @@ fi
 sync
 
 # 启动服务
-"${QPKG_DIR}/spacemap.sh" start || true
+"${QPKG_DIR}/spacemap.sh" start || fail_install "SpaceMap failed to start. See ${QPKG_DIR}/data/spacemap.log"
 
 if [ -x /usr/local/sbin/notify ]; then
     /usr/local/sbin/notify send -A A039 -C C001 -M 46 -l info -t 3 "[{0}] {1} {2} has been installed in {3} successfully." "App Center" "${QPKG_DISPLAY_NAME}" "${QPKG_VER}" "${QPKG_DIR}" 2>/dev/null || true

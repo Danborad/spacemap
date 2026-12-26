@@ -1,4 +1,4 @@
-# SpaceMap v2.5.4 - NAS 存储空间可视化分析器
+# SpaceMap v2.5.5 - NAS 存储空间可视化分析器
 
 SpaceMap 是一款参考群晖存储空间分析器设计的轻量级 NAS 空间分析工具，采用 **Go 单二进制 + SQLite + 纯离线前端** 架构，原生支持 **飞牛 fnOS (`.fpk`)**、**威联通 QNAP (`.qpkg`)**、**绿联 UGOS Pro (`.upk`)** 与 **Docker** 部署，同时兼容 `x86_64` 与 `ARM64` 架构。
 
@@ -27,9 +27,9 @@ chmod +x scripts/build-all.sh
 ```
 
 打包产物位于 `dist/` 目录：
-- **飞牛 fnOS**：`dist/spacemap_2.5.4_x86.fpk`、`dist/spacemap_2.5.4_arm64.fpk`
-- **威联通 QNAP**：`dist/SpaceMap_2.5.4_x86_64.qpkg`、`dist/SpaceMap_2.5.4_arm_64.qpkg`
-- **绿联 UGOS Pro**：`dist/SpaceMap_2.5.4_amd64.upk`、`dist/SpaceMap_2.5.4_arm64.upk`
+- **飞牛 fnOS**：`dist/spacemap_2.5.5_x86.fpk`、`dist/spacemap_2.5.5_arm64.fpk`
+- **威联通 QNAP**：`dist/SpaceMap_2.5.5_x86_64.qpkg`、`dist/SpaceMap_2.5.5_arm_64.qpkg`
+- **绿联 UGOS Pro**：`dist/SpaceMap_2.5.5_amd64.upk`、`dist/SpaceMap_2.5.5_arm64.upk`
 - **裸二进制**：`dist/bin/spacemap-linux-amd64`、`dist/bin/spacemap-linux-arm64`
 
 ### 飞牛 fnOS 安装方式
@@ -40,12 +40,13 @@ chmod +x scripts/build-all.sh
 ### 威联通 QNAP 安装方式
 1. 打开威联通【App Center】 -> 右上角【手动安装】，上传对应架构的 `.qpkg`。
 2. 套件自动识别 `/share` 下的有效共享文件夹（自动过滤系统卷与循环挂载），安装后即可在桌面打开（端口 `7080`）。
+3. 如果 2.5.4 更新后无法打开，请直接在 App Center 手动覆盖安装新版，勿先卸载。套件会保留原有数据库和设置。新启动脚本把 SQLite 临时文件放在套件数据卷，旧启动脚本可通过覆盖安装更新。
 
 ---
 
 ## Docker 部署
 
-`latest` 跟随正式版本，也可用 `2.5.4` 或 `v2.5.4` 固定版本。开发分支镜像使用 `dev` 或 `sha-<短提交号>`。升级到 2.5.4 后，首次启动会重建部分索引，旧版秒级查重缓存会在下次查重时重新计算。
+`latest` 跟随正式版本，也可用 `2.5.5` 或 `v2.5.5` 固定版本。开发分支镜像使用 `dev` 或 `sha-<短提交号>`。从 2.5.3 或更早版本升级后，首次启动会重建部分索引，旧版秒级查重缓存会在下次查重时重新计算。
 
 ```yaml
 services:

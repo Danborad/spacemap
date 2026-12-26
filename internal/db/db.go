@@ -4,13 +4,16 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const MaxDetailedScansPerRoot = 5
@@ -179,11 +182,6 @@ func (d *DB) migrateSchema() error {
 		`CREATE INDEX IF NOT EXISTS idx_files_scan_size ON scan_files(scan_id, size DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_files_scan_mtime ON scan_files(scan_id, mtime ASC);`,
 		`CREATE INDEX IF NOT EXISTS idx_files_scan_type ON scan_files(scan_id, file_type);`,
-		// parent_size 已覆盖 (scan_id, parent_path)。在事务中替换旧索引以复用空间。
-		`DROP INDEX IF EXISTS idx_files_scan_parent;`,
-		`DROP INDEX IF EXISTS idx_files_scan_path;`,
-		`CREATE INDEX IF NOT EXISTS idx_files_path_scan ON scan_files(path, scan_id);`,
-		`CREATE INDEX IF NOT EXISTS idx_files_scan_inode ON scan_files(scan_id, inode_key);`,
 		`CREATE TABLE IF NOT EXISTS file_hash_cache (
 			inode_key TEXT NOT NULL,
 			size INTEGER NOT NULL,
@@ -221,10 +219,39 @@ func (d *DB) migrateSchema() error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	// 旧版启动脚本可能仍使用容量很小的系统临时分区。排序空间不足时
+	// 回滚整个索引替换，保留旧索引，不影响必需的表结构和缓存字段。
+	if err := d.upgradeFileIndexes(); err != nil {
+		var dbErr *sqlite.Error
+		if !errors.As(err, &dbErr) || dbErr.Code() != sqlite3.SQLITE_FULL {
+			return fmt.Errorf("升级文件索引失败: %w", err)
+		}
+		log.Printf("数据库或临时空间不足，已保留原有文件索引，下次启动重试: %v", err)
+	}
 	// 将上次进程异常中断残留的 running 记录标记为 failed
 	_, _ = d.conn.Exec(`UPDATE scans SET status='failed', error_msg='服务异常重启导致中断', finished_at=? WHERE status='running'`, time.Now().UnixMilli())
 	go d.warmScanTypeStatsCache()
 	return nil
+}
+
+func (d *DB) upgradeFileIndexes() error {
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, stmt := range []string{
+		// parent_size 已覆盖 (scan_id, parent_path)。在事务中替换旧索引以复用空间。
+		`DROP INDEX IF EXISTS idx_files_scan_parent;`,
+		`DROP INDEX IF EXISTS idx_files_scan_path;`,
+		`CREATE INDEX IF NOT EXISTS idx_files_path_scan ON scan_files(path, scan_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_files_scan_inode ON scan_files(scan_id, inode_key);`,
+	} {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (d *DB) migrateLegacyJSON(dataDir string) {
