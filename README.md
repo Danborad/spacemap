@@ -1,6 +1,6 @@
-# SpaceMap v2.0 - NAS 存储空间可视化分析器
+# SpaceMap v2.5.4 - NAS 存储空间可视化分析器
 
-SpaceMap 是一款参考群晖存储空间分析器设计的轻量级 NAS 空间分析工具，采用 **Go 单二进制 + SQLite + 纯离线前端** 架构，原生支持 **飞牛 fnOS (`.fpk`)**、**威联通 QNAP (`.qpkg`)** 与 **Docker** 部署，同时兼容 `x86_64` 与 `ARM64` 架构。
+SpaceMap 是一款参考群晖存储空间分析器设计的轻量级 NAS 空间分析工具，采用 **Go 单二进制 + SQLite + 纯离线前端** 架构，原生支持 **飞牛 fnOS (`.fpk`)**、**威联通 QNAP (`.qpkg`)**、**绿联 UGOS Pro (`.upk`)** 与 **Docker** 部署，同时兼容 `x86_64` 与 `ARM64` 架构。
 
 ## 核心特性
 
@@ -10,14 +10,14 @@ SpaceMap 是一款参考群晖存储空间分析器设计的轻量级 NAS 空间
   - **空间总览**：Treemap 矩形树图 / 横向条形图切换、按占用空间（可切按数量）的文件类型环形图、历史增长曲线。
   - **目录分析**：面包屑路径下钻，精准展示子文件夹与直接文件。
   - **大文件排行**：关键词搜索、类型与体积筛选、排序分页与 CSV/JSON 报告导出。
-  - **精确重复文件清理**：大小预筛 -> 首尾 64KB 指纹 -> 全量 SHA-256 校验，支持“保留最新 / 保留最旧”快捷勾选。
+  - **重复文件清理**。大小预筛和 5 点指纹筛选后，可选多核 BLAKE2b 全量校验或 16 点极速采样。极速结果仅为疑似副本。重复文件页面删除或合并前会与保留文件逐字节比对，每组至少保留一份。普通文件删除不做查重复核。
   - **冷数据清理**：快速筛出 90 天 / 180 天 / 1 年 / 2 年未修改的沉睡大文件。
 - **SSE 实时进度 & 后台定时任务**：实时展示当前扫描目录与文件数，支持随时取消及每天/每周/固定间隔自动扫描。
 - **安全保护**：默认感知挂载只读状态（`:ro` 时自动禁用删除）、批量删除二次确认清单弹窗、SQLite 持久化密码登录会话。
 
 ---
 
-## 一键打包飞牛 `.fpk`、威联通 `.qpkg` 与双架构二进制
+## 一键打包飞牛 `.fpk`、威联通 `.qpkg`、绿联 `.upk` 与双架构二进制
 
 在 Linux/macOS 环境下执行（需要 Go 1.25+ 与 `tar`）：
 
@@ -27,8 +27,9 @@ chmod +x scripts/build-all.sh
 ```
 
 打包产物位于 `dist/` 目录：
-- **飞牛 fnOS**：`dist/spacemap_2.0.0_x86.fpk`、`dist/spacemap_2.0.0_arm64.fpk`
-- **威联通 QNAP**：`dist/SpaceMap_2.0.0_x86_64.qpkg`、`dist/SpaceMap_2.0.0_arm_64.qpkg`
+- **飞牛 fnOS**：`dist/spacemap_2.5.4_x86.fpk`、`dist/spacemap_2.5.4_arm64.fpk`
+- **威联通 QNAP**：`dist/SpaceMap_2.5.4_x86_64.qpkg`、`dist/SpaceMap_2.5.4_arm_64.qpkg`
+- **绿联 UGOS Pro**：`dist/SpaceMap_2.5.4_amd64.upk`、`dist/SpaceMap_2.5.4_arm64.upk`
 - **裸二进制**：`dist/bin/spacemap-linux-amd64`、`dist/bin/spacemap-linux-arm64`
 
 ### 飞牛 fnOS 安装方式
@@ -43,6 +44,8 @@ chmod +x scripts/build-all.sh
 ---
 
 ## Docker 部署
+
+`latest` 跟随正式版本，也可用 `2.5.4` 或 `v2.5.4` 固定版本。开发分支镜像使用 `dev` 或 `sha-<短提交号>`。升级到 2.5.4 后，首次启动会重建部分索引，旧版秒级查重缓存会在下次查重时重新计算。
 
 ```yaml
 services:

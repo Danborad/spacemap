@@ -5,10 +5,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -19,8 +19,6 @@ import (
 
 	"spacemap/internal/db"
 )
-
-const fullByteCompareLimit = 128 * 1024 * 1024
 
 // HardlinkGroupRequest 描述一组待合并硬链接的请求（将 Targets 链接至 Source）。
 type HardlinkGroupRequest struct {
@@ -59,7 +57,7 @@ type HardlinkOutcome struct {
 }
 
 // HardlinkFile 安全且原子地将 targetPath 替换为指向 sourcePath 的硬链接。
-// 流程：同卷校验 -> 常规文件与权限校验 -> 内容强一致性复核（<=128MB 全量逐字节比对 + SHA-256；超大文件核验 DB inode/size/mtime/hash + 首中尾三段逐字节比对）
+// 流程：同卷校验 -> 常规文件与权限校验 -> 实时全量逐字节比对
 // -> 同目录临时硬链接 -> Rename 前 TOCTOU 与真实硬链接复核 -> os.Rename 原子覆盖 -> inode 复检。
 func HardlinkFile(ctx context.Context, database *db.DB, scanID int64, sourcePath, targetPath, expectedHash string) (HardlinkOutcome, error) {
 	srcClean := filepath.Clean(sourcePath)
@@ -116,7 +114,7 @@ func HardlinkFile(ctx context.Context, database *db.DB, scanID int64, sourcePath
 		return HardlinkOutcome{}, errors.New("源文件与目标文件属主不同且权限受限，为防止硬链接后无权读取已跳过")
 	}
 
-	if err := verifyHardlinkContent(ctx, database, scanID, srcClean, dstClean, srcInfo, dstInfo, srcInodeKey, dstInodeKey, strings.ToLower(strings.TrimSpace(expectedHash))); err != nil {
+	if err := verifyPair(ctx, database, scanID, srcClean, dstClean, srcInfo, dstInfo, expectedHash); err != nil {
 		return HardlinkOutcome{}, err
 	}
 
@@ -164,6 +162,10 @@ func HardlinkFile(ctx context.Context, database *db.DB, scanID int64, sourcePath
 		return HardlinkOutcome{}, errors.New("操作期间文件被其他进程修改，已安全中止（原文件未受损）")
 	}
 
+	if err := ctx.Err(); err != nil {
+		_ = os.Remove(tmpPath)
+		return HardlinkOutcome{}, err
+	}
 	if err := os.Rename(tmpPath, dstClean); err != nil {
 		_ = os.Remove(tmpPath)
 		return HardlinkOutcome{}, fmt.Errorf("原子替换目标文件失败（原文件未受损）: %w", err)
@@ -191,226 +193,127 @@ func HardlinkFile(ctx context.Context, database *db.DB, scanID int64, sourcePath
 	}, nil
 }
 
-func verifyHardlinkContent(
-	ctx context.Context,
-	database *db.DB,
-	scanID int64,
-	srcPath, dstPath string,
-	srcInfo, dstInfo os.FileInfo,
-	srcInodeKey, dstInodeKey string,
-	expectedHash string,
-) error {
-	size := srcInfo.Size()
+// DeleteDuplicate 要求存在单独的保留路径。调用方负责路径授权并排除本批次所有保留路径。
+func DeleteDuplicate(ctx context.Context, database *db.DB, scanID int64, src, dst, expected string) error {
+	if src == dst || database == nil || scanID <= 0 || !IsValidDuplicateHash(expected) {
+		return errors.New("缺少保留副本或有效查重记录")
+	}
+	source, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	target, err := os.Lstat(dst)
+	if err != nil {
+		return err
+	}
+	if err := verifyPair(ctx, database, scanID, src, dst, source, target, expected); err != nil {
+		return err
+	}
+	return os.Remove(dst)
+}
 
-	// <= 128 MiB：无条件进行实时全量逐字节比对并在同一遍中校验 expectedHash（兼容 b2t: 与旧版 SHA-256；fast: 则已由全量逐字节比对完全担保）
-	if size <= fullByteCompareLimit {
-		shaHex, b2tHash, equal, err := compareFilesByteByByte(ctx, srcPath, dstPath)
-		if err != nil {
-			return fmt.Errorf("逐字节比对文件内容失败: %w", err)
-		}
-		if !equal {
-			return errors.New("文件内容存在差异，已中止硬链接（原文件未受损）")
-		}
-		if strings.HasPrefix(expectedHash, hashPrefixFullB2T) {
-			if !strings.EqualFold(b2tHash, expectedHash) {
-				return errors.New("文件 BLAKE2b 校验值与查重结果不一致，已中止硬链接（原文件未受损）")
-			}
-		} else if isHex64(expectedHash) {
-			if !strings.EqualFold(shaHex, expectedHash) {
-				return errors.New("文件 SHA-256 与查重结果不一致，已中止硬链接（原文件未受损）")
-			}
-		}
-		return nil
+// 删除和合并共用实时复核，无论文件大小均不依赖缓存。
+func verifyPair(ctx context.Context, database *db.DB, scanID int64, src, dst string, source, target os.FileInfo, expected string) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-
-	// > 128 MiB：如果已有匹配的全量哈希快照（b2t: 或 legacy SHA-256）且 inode/size/mtime 未变，走快速三段复核；
-	// 否则（包括来自 fast: 极速 16 点采样模式的条目），自动执行多核 BLAKE2b 全量复核并写入缓存！
-	if IsFullContentHash(expectedHash) && database != nil && scanID > 0 {
-		srcItem, err1 := database.GetScanFileByPath(scanID, srcPath)
-		dstItem, err2 := database.GetScanFileByPath(scanID, dstPath)
-		if err1 == nil && err2 == nil && srcItem != nil && dstItem != nil &&
-			IsFullContentHash(srcItem.FullHash) && IsFullContentHash(dstItem.FullHash) &&
-			strings.EqualFold(srcItem.FullHash, dstItem.FullHash) &&
-			strings.EqualFold(srcItem.FullHash, expectedHash) &&
-			srcItem.InodeKey == srcInodeKey && dstItem.InodeKey == dstInodeKey &&
-			srcItem.Size == size && dstItem.Size == size &&
-			srcItem.Mtime == srcInfo.ModTime().Unix() && dstItem.Mtime == dstInfo.ModTime().Unix() {
-			if err := compareSampledSegments(srcPath, dstPath, size); err != nil {
-				return err
-			}
-			pSrc, err := computePartialHash(srcPath, size)
-			if err != nil {
-				return fmt.Errorf("复检源文件指纹失败: %w", err)
-			}
-			pDst, err := computePartialHash(dstPath, size)
-			if err != nil {
-				return fmt.Errorf("复检目标文件指纹失败: %w", err)
-			}
-			if pSrc != pDst ||
-				(strings.HasPrefix(srcItem.PartialHash, hashPrefixPartial5) && pSrc != srcItem.PartialHash) ||
-				(strings.HasPrefix(dstItem.PartialHash, hashPrefixPartial5) && pDst != dstItem.PartialHash) {
-				return errors.New("文件内容已发生变化，已中止硬链接（原文件未受损）")
-			}
-			return nil
-		}
+	a, err := fileKey(source)
+	if err != nil {
+		return err
 	}
-
-	// 自动升级为全量 BLAKE2b 多核校验（先查跨扫描持久缓存）
-	var hSrc, hDst string
-	if database != nil {
-		hSrc, _ = database.GetCachedFileHash(srcInodeKey, size, srcInfo.ModTime().Unix(), hashAlgoFullB2T)
-		hDst, _ = database.GetCachedFileHash(dstInodeKey, size, dstInfo.ModTime().Unix(), hashAlgoFullB2T)
-	}
-	if !strings.HasPrefix(hSrc, hashPrefixFullB2T) {
-		var err error
-		hSrc, err = computeFastFullHash(ctx, srcPath, nil)
-		if err != nil {
-			return fmt.Errorf("全量复核源文件失败: %w", err)
-		}
-		if database != nil {
-			_ = database.SaveCachedFileHash(srcInodeKey, size, srcInfo.ModTime().Unix(), hashAlgoFullB2T, hSrc)
-		}
-	}
-	if !strings.HasPrefix(hDst, hashPrefixFullB2T) {
-		var err error
-		hDst, err = computeFastFullHash(ctx, dstPath, nil)
-		if err != nil {
-			return fmt.Errorf("全量复核目标文件失败: %w", err)
-		}
-		if database != nil {
-			_ = database.SaveCachedFileHash(dstInodeKey, size, dstInfo.ModTime().Unix(), hashAlgoFullB2T, hDst)
-		}
-	}
-	if !strings.EqualFold(hSrc, hDst) {
-		return errors.New("全量 BLAKE2b 复核发现文件内容不一致，已中止硬链接（原文件未受损）")
-	}
-	if strings.HasPrefix(expectedHash, hashPrefixFullB2T) && !strings.EqualFold(hSrc, expectedHash) {
-		return errors.New("全量 BLAKE2b 复核与查重记录不一致，已中止硬链接（原文件未受损）")
+	b, err := fileKey(target)
+	if err != nil || a.Size != b.Size {
+		return errFileChanged
 	}
 	if database != nil && scanID > 0 {
-		if srcItem, _ := database.GetScanFileByPath(scanID, srcPath); srcItem != nil {
-			_ = database.UpdateFileHashes(srcItem.ID, srcItem.PartialHash, hSrc)
-		}
-		if dstItem, _ := database.GetScanFileByPath(scanID, dstPath); dstItem != nil {
-			_ = database.UpdateFileHashes(dstItem.ID, dstItem.PartialHash, hDst)
-		}
-	}
-	return nil
-}
-
-func compareFilesByteByByte(ctx context.Context, srcPath, dstPath string) (string, string, bool, error) {
-	fSrc, err := os.Open(srcPath)
-	if err != nil {
-		return "", "", false, err
-	}
-	defer fSrc.Close()
-
-	fDst, err := os.Open(dstPath)
-	if err != nil {
-		return "", "", false, err
-	}
-	defer fDst.Close()
-
-	shaH := sha256.New()
-	var digests [][32]byte
-	chunkBuf := make([]byte, fullHashChunkSize)
-	chunkFilled := 0
-	var totalRead int64
-
-	bufA := make([]byte, 256*1024)
-	bufB := make([]byte, 256*1024)
-
-	for {
-		if ctx.Err() != nil {
-			return "", "", false, ctx.Err()
-		}
-		nA, errA := io.ReadFull(fSrc, bufA)
-		nB, errB := io.ReadFull(fDst, bufB)
-		if errA != nil && errA != io.EOF && errA != io.ErrUnexpectedEOF {
-			return "", "", false, errA
-		}
-		if errB != nil && errB != io.EOF && errB != io.ErrUnexpectedEOF {
-			return "", "", false, errB
-		}
-		if nA != nB || !bytes.Equal(bufA[:nA], bufB[:nB]) {
-			return "", "", false, nil
-		}
-		if nA > 0 {
-			_, _ = shaH.Write(bufA[:nA])
-			totalRead += int64(nA)
-			rem := bufA[:nA]
-			for len(rem) > 0 {
-				cp := copy(chunkBuf[chunkFilled:], rem)
-				chunkFilled += cp
-				rem = rem[cp:]
-				if chunkFilled == fullHashChunkSize {
-					digests = append(digests, blake2b.Sum256(chunkBuf))
-					chunkFilled = 0
-				}
+		for path, key := range map[string]db.HashKey{src: a, dst: b} {
+			item, err := database.GetScanFileByPath(scanID, path)
+			if err != nil {
+				return err
+			}
+			if item == nil || !matchesSnapshot(key, *item) {
+				return errFileChanged
 			}
 		}
-		if errA == io.EOF || errA == io.ErrUnexpectedEOF {
-			if errB == io.EOF || errB == io.ErrUnexpectedEOF {
-				if chunkFilled > 0 {
-					digests = append(digests, blake2b.Sum256(chunkBuf[:chunkFilled]))
-				}
-				root, _ := blake2b.New256(nil)
-				var sizeBuf [8]byte
-				binary.LittleEndian.PutUint64(sizeBuf[:], uint64(totalRead))
-				_, _ = root.Write(sizeBuf[:])
-				for i := range digests {
-					_, _ = root.Write(digests[i][:])
-				}
-				return hex.EncodeToString(shaH.Sum(nil)), hashPrefixFullB2T + hex.EncodeToString(root.Sum(nil)), true, nil
-			}
-			return "", "", false, nil
-		}
 	}
+	f, err := openChecked(src, a)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	g, err := openChecked(dst, b)
+	if err != nil {
+		return err
+	}
+	defer g.Close()
+	expected = strings.ToLower(strings.TrimSpace(expected))
+	if err := compareContents(ctx, f, g, a.Size, expected); err != nil {
+		return err
+	}
+	if !unchanged(src, a) || !unchanged(dst, b) {
+		return errFileChanged
+	}
+	return ctx.Err()
 }
 
-func compareSampledSegments(srcPath, dstPath string, size int64) error {
-	fSrc, err := os.Open(srcPath)
-	if err != nil {
-		return fmt.Errorf("打开源文件校验失败: %w", err)
-	}
-	defer fSrc.Close()
-
-	fDst, err := os.Open(dstPath)
-	if err != nil {
-		return fmt.Errorf("打开目标文件校验失败: %w", err)
-	}
-	defer fDst.Close()
-
-	offsets := []int64{0}
-	if size > partialSampleSize*3 {
-		offsets = append(offsets, (size/2)-(partialSampleSize/2))
-	}
-	if size > partialSampleSize {
-		offsets = append(offsets, size-partialSampleSize)
-	}
-
-	bufA := make([]byte, partialSampleSize)
-	bufB := make([]byte, partialSampleSize)
-	for _, off := range offsets {
-		if _, err := fSrc.Seek(off, io.SeekStart); err != nil {
-			return fmt.Errorf("定位源文件失败: %w", err)
+// 严格模式在逐字节比对的同时计算原报告摘要。极速模式先核对采样，再比较全部内容。
+func compareContents(ctx context.Context, f, g *os.File, size int64, expected string) error {
+	var digest hash.Hash
+	var prefix string
+	switch {
+	case strings.HasPrefix(expected, hashPrefixFullB2T):
+		digest, prefix = newTreeRoot(size), hashPrefixFullB2T
+	case isHex64(expected):
+		digest = sha256.New()
+	case strings.HasPrefix(expected, hashPrefixFast16):
+		got, err := computeSampledHash(ctx, f, size, fastSamplePoints, hashPrefixFast16, make([]byte, partialSampleSize))
+		if err != nil {
+			return err
 		}
-		if _, err := fDst.Seek(off, io.SeekStart); err != nil {
-			return fmt.Errorf("定位目标文件失败: %w", err)
+		if got != expected {
+			return errFileChanged
 		}
-		nA, errA := io.ReadFull(fSrc, bufA)
-		nB, errB := io.ReadFull(fDst, bufB)
-		if errA != nil && errA != io.ErrUnexpectedEOF {
-			return fmt.Errorf("读取源文件校验段失败: %w", errA)
+		if _, err = f.Seek(0, io.SeekStart); err != nil {
+			return err
 		}
-		if errB != nil && errB != io.ErrUnexpectedEOF {
-			return fmt.Errorf("读取目标文件校验段失败: %w", errB)
+	case expected != "":
+		return errors.New("查重指纹无效")
+	}
+	bufSize := min(size, 256<<10)
+	bufA, bufB := make([]byte, bufSize), make([]byte, bufSize)
+	var leaf hash.Hash
+	if prefix == hashPrefixFullB2T {
+		leaf, _ = blake2b.New256(nil)
+	}
+	for remaining := size; remaining > 0; {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if nA != nB || !bytes.Equal(bufA[:nA], bufB[:nB]) {
-			return errors.New("文件内容采样校验不一致，已中止硬链接（原文件未受损）")
+		n := min(remaining, bufSize)
+		if _, err := io.ReadFull(f, bufA[:n]); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(g, bufB[:n]); err != nil {
+			return err
+		}
+		if !bytes.Equal(bufA[:n], bufB[:n]) {
+			return errors.New("文件内容存在差异，已跳过操作")
+		}
+		remaining -= n
+		if leaf != nil {
+			_, _ = leaf.Write(bufA[:n])
+			if remaining == 0 || (size-remaining)%fullHashChunkSize == 0 {
+				_, _ = digest.Write(leaf.Sum(nil))
+				leaf.Reset()
+			}
+		} else if digest != nil {
+			_, _ = digest.Write(bufA[:n])
 		}
 	}
-	return nil
+	if digest != nil && prefix+hex.EncodeToString(digest.Sum(nil)) != expected {
+		return errFileChanged
+	}
+	return ctx.Err()
 }
 
 func translateLinkError(err error) error {

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -95,6 +94,7 @@ type DuplicateReport struct {
 	MinSize          int64            `json:"minSize"`
 	Mode             string           `json:"mode"`
 	Partial          bool             `json:"partial,omitempty"`
+	SkippedFiles     int              `json:"skippedFiles,omitempty"`
 	GroupCount       int              `json:"groupCount"`
 	DuplicateFiles   int              `json:"duplicateFiles"`
 	ReclaimableBytes int64            `json:"reclaimableBytes"`
@@ -110,6 +110,7 @@ type DuplicateProgress struct {
 	Status           string           `json:"status"` // "idle" | "running" | "completed" | "cancelled" | "failed"
 	Stage            string           `json:"stage"`  // "preparing" | "partial_hash" | "full_hash" | "aggregating" | "done"
 	StageLabel       string           `json:"stageLabel"`
+	SkippedFiles     int              `json:"skippedFiles,omitempty"`
 	CandidateFiles   int              `json:"candidateFiles"`
 	PartialDone      int              `json:"partialDone"`
 	FullHashTotal    int              `json:"fullHashTotal"`
@@ -266,7 +267,7 @@ func (m *DuplicateManager) StartAsyncWithMode(scanID int64, minSize int64, mode 
 			if report != nil && report.GroupCount > 0 {
 				final.GroupsFound = report.GroupCount
 				final.Report = report
-				final.Message = "已停止查重，已展示停止前确认的重复文件（已完成文件的哈希缓存已保留，下次查重自动跳过）"
+				final.Message = "已停止查重，已展示停止前找到的分组（已完成文件的哈希缓存已保留，下次查重自动跳过）"
 			} else {
 				final.Report = nil
 				final.Message = "已停止重复文件扫描（已完成文件的哈希缓存已保留，下次查重将自动跳过）"
@@ -334,7 +335,7 @@ func FindDuplicatesWithOptions(ctx context.Context, database *db.DB, scanID int6
 		return nil, ctx.Err()
 	}
 
-	candidates, err := database.GetDuplicateSizeCandidates(scanID, minSize)
+	candidates, err := database.GetDuplicateSizeCandidates(ctx, scanID, minSize)
 	if err != nil {
 		return nil, err
 	}
@@ -342,28 +343,21 @@ func FindDuplicatesWithOptions(ctx context.Context, database *db.DB, scanID int6
 		return nil, ctx.Err()
 	}
 
-	// 按文件大小分桶，排除单桶不足 2 个或全部指向同一 inode 的桶
-	bySize := make(map[int64][]db.FileItem)
-	for _, f := range candidates {
-		bySize[f.Size] = append(bySize[f.Size], f)
-	}
-
-	type sizeBucket struct {
-		size  int64
-		files []db.FileItem
-	}
-	var buckets []sizeBucket
+	// SQL 已按大小降序排列。直接引用连续区间，避免再复制和排序整份候选列表。
+	var buckets [][]db.FileItem
 	candidateFiles := 0
-	for size, list := range bySize {
-		if len(list) < 2 || allSameInode(list) {
-			continue
+	for i := 0; i < len(candidates); {
+		j := i + 1
+		for j < len(candidates) && candidates[j].Size == candidates[i].Size {
+			j++
 		}
-		buckets = append(buckets, sizeBucket{size: size, files: list})
-		candidateFiles += len(list)
+		list := candidates[i:j:j]
+		if len(list) >= 2 && !allSameInode(list) {
+			buckets = append(buckets, list)
+			candidateFiles += len(list)
+		}
+		i = j
 	}
-	sort.Slice(buckets, func(i, j int) bool {
-		return buckets[i].size > buckets[j].size
-	})
 
 	prog.CandidateFiles = candidateFiles
 	if candidateFiles == 0 {
@@ -375,91 +369,53 @@ func FindDuplicatesWithOptions(ctx context.Context, database *db.DB, scanID int6
 		}, nil
 	}
 
-	// 第一阶段：5 点 320KB 局部指纹预筛（优先复用缓存与同 inode 结果）
+	// 第一阶段：5 点局部指纹预筛（仅复用当前文件版本的缓存）
 	prog.Stage = "partial_hash"
 	prog.StageLabel = "阶段 1/2：5 点 320KB 指纹预筛"
 	emit(true)
 
-	inodePartial := make(map[string]string)
-	byPartial := make(map[string][]db.FileItem)
+	reader := hashReader{database: database}
 
-	for _, b := range buckets {
-		for _, f := range b.files {
+	var fullBuckets [][]db.FileItem
+	var fullHashTotal int
+	var totalBytes int64
+	for _, bucket := range buckets {
+		byPartial := make(map[string][]db.FileItem)
+		for _, f := range bucket {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 			prog.CurrentPath = f.Path
 			emit(false)
 
-			pHash := ""
-			if strings.HasPrefix(f.PartialHash, hashPrefixPartial5) {
-				pHash = f.PartialHash
+			pHash, err := reader.hash(ctx, f, hashAlgoPartial5, nil)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
-			if pHash == "" && f.InodeKey != "" {
-				if cached, ok := inodePartial[f.InodeKey]; ok {
-					pHash = cached
-				} else if dbCached, _ := database.GetCachedFileHash(f.InodeKey, f.Size, f.Mtime, hashAlgoPartial5); dbCached != "" {
-					pHash = dbCached
-					inodePartial[f.InodeKey] = dbCached
-				}
-			}
-			if pHash == "" {
-				h, err := computePartialHash(f.Path, b.size)
-				if err != nil {
-					if ctx.Err() != nil {
-						return nil, ctx.Err()
-					}
-					prog.PartialDone++
-					prog.ProgressPct = 20.0 * float64(prog.PartialDone) / float64(candidateFiles)
-					emit(false)
-					continue
-				}
-				pHash = h
-				if f.InodeKey != "" {
-					inodePartial[f.InodeKey] = pHash
-					_ = database.SaveCachedFileHash(f.InodeKey, f.Size, f.Mtime, hashAlgoPartial5, pHash)
-				}
-				if pHash != f.PartialHash {
-					f.PartialHash = pHash
-					_ = database.UpdateFileHashes(f.ID, f.PartialHash, f.FullHash)
-				}
-			} else if pHash != f.PartialHash {
+			if err == nil {
 				f.PartialHash = pHash
-				_ = database.UpdateFileHashes(f.ID, f.PartialHash, f.FullHash)
+				byPartial[pHash] = append(byPartial[pHash], f)
+			} else {
+				prog.SkippedFiles++
 			}
-
-			byPartial[pHash] = append(byPartial[pHash], f)
 			prog.PartialDone++
 			prog.ProgressPct = 20.0 * float64(prog.PartialDone) / float64(candidateFiles)
 			emit(false)
 		}
-	}
-
-	// 汇总需要进入第二阶段的文件桶
-	var fullBuckets []sizeBucket
-	var fullHashTotal int
-	var totalBytes int64
-	for _, list := range byPartial {
-		if len(list) < 2 || allSameInode(list) {
-			continue
-		}
-		fullBuckets = append(fullBuckets, sizeBucket{size: list[0].Size, files: list})
-		fullHashTotal += len(list)
-		for _, f := range list {
-			if normMode == DuplicateModeFast {
-				sampleAmt := f.Size
-				if sampleAmt > fastSamplePoints*partialSampleSize {
-					sampleAmt = fastSamplePoints * partialSampleSize
-				}
-				totalBytes += sampleAmt
-			} else {
-				totalBytes += f.Size
+		// 不同大小的文件无需互相比较。每批只留下需要第二阶段复核的组。
+		for _, list := range byPartial {
+			if len(list) < 2 || allSameInode(list) {
+				continue
 			}
+			fullBuckets = append(fullBuckets, list)
+			fullHashTotal += len(list)
+			amount := list[0].Size
+			if normMode == DuplicateModeFast {
+				amount = min(amount, fastSamplePoints*partialSampleSize)
+			}
+			totalBytes += int64(len(list)) * amount
 		}
 	}
-	sort.Slice(fullBuckets, func(i, j int) bool {
-		return fullBuckets[i].size > fullBuckets[j].size
-	})
 
 	prog.FullHashTotal = fullHashTotal
 	prog.TotalBytes = totalBytes
@@ -505,11 +461,16 @@ func FindDuplicatesWithOptions(ctx context.Context, database *db.DB, scanID int6
 	// 第二阶段：全量多核 BLAKE2b 校验 或 极速 16 点采样校验
 	byFull := make(map[string][]db.FileItem)
 	countedGroups := make(map[string]bool)
-	inodeFull := make(map[string]string)
+	algo := hashAlgoFullB2T
+	if normMode == DuplicateModeFast {
+		algo = hashAlgoFast16
+	}
 
 	cancelResult := func() (*DuplicateReport, error) {
 		if prog.GroupsFound > 0 {
-			return buildDuplicateReport(scanID, minSize, normMode, true, byFull), ctx.Err()
+			report := buildDuplicateReport(scanID, minSize, normMode, true, byFull)
+			report.SkippedFiles = prog.SkippedFiles
+			return report, ctx.Err()
 		}
 		return nil, ctx.Err()
 	}
@@ -524,8 +485,8 @@ func FindDuplicatesWithOptions(ctx context.Context, database *db.DB, scanID int6
 		updateStage2Metrics()
 		emit(true)
 
-		for _, b := range fullBuckets {
-			for _, f := range b.files {
+		for _, bucket := range fullBuckets {
+			for _, f := range bucket {
 				if ctx.Err() != nil {
 					return cancelResult()
 				}
@@ -537,92 +498,32 @@ func FindDuplicatesWithOptions(ctx context.Context, database *db.DB, scanID int6
 					expectedAmt = fastSamplePoints * partialSampleSize
 				}
 
-				fHash := ""
+				var fileRead int64
+				fHash, err := reader.hash(ctx, f, algo, func(delta int64) {
+					fileRead += delta
+					diskReadBytes += delta
+					prog.ProcessedBytes += delta
+					updateStage2Metrics()
+					emit(false)
+				})
+				if ctx.Err() != nil {
+					return cancelResult()
+				}
+				// 命中缓存或跳过未读部分均计入进度，不计入实际读盘速度。
+				if remain := expectedAmt - fileRead; remain > 0 {
+					cacheHitBytes += remain
+					prog.ProcessedBytes += remain
+				}
+				prog.FullHashDone++
+				if err != nil {
+					prog.SkippedFiles++
+					updateStage2Metrics()
+					emit(false)
+					continue
+				}
 				if normMode == DuplicateModeFull {
-					if strings.HasPrefix(f.FullHash, hashPrefixFullB2T) && IsFullContentHash(f.FullHash) {
-						fHash = f.FullHash
-					}
-					if fHash == "" && f.InodeKey != "" {
-						if cached, ok := inodeFull[f.InodeKey]; ok {
-							fHash = cached
-						} else if dbCached, _ := database.GetCachedFileHash(f.InodeKey, f.Size, f.Mtime, hashAlgoFullB2T); IsFullContentHash(dbCached) {
-							fHash = dbCached
-							inodeFull[f.InodeKey] = dbCached
-						}
-					}
-				} else {
-					if f.InodeKey != "" {
-						if cached, ok := inodeFull[f.InodeKey]; ok {
-							fHash = cached
-						} else if dbCached, _ := database.GetCachedFileHash(f.InodeKey, f.Size, f.Mtime, hashAlgoFast16); strings.HasPrefix(dbCached, hashPrefixFast16) {
-							fHash = dbCached
-							inodeFull[f.InodeKey] = dbCached
-						}
-					}
+					f.FullHash = fHash
 				}
-
-				if fHash != "" {
-					cacheHitBytes += expectedAmt
-					prog.ProcessedBytes += expectedAmt
-					prog.FullHashDone++
-					if normMode == DuplicateModeFull && fHash != f.FullHash {
-						f.FullHash = fHash
-						_ = database.UpdateFileHashes(f.ID, f.PartialHash, f.FullHash)
-					}
-				} else {
-					var fileRead int64
-					var h string
-					var hashErr error
-					if normMode == DuplicateModeFast {
-						h, hashErr = computeFastSampleHash(ctx, f.Path, f.Size)
-						if hashErr == nil {
-							fileRead = expectedAmt
-							diskReadBytes += expectedAmt
-							prog.ProcessedBytes += expectedAmt
-						}
-					} else {
-						h, hashErr = computeFastFullHash(ctx, f.Path, func(delta int64) {
-							fileRead += delta
-							diskReadBytes += delta
-							prog.ProcessedBytes += delta
-							updateStage2Metrics()
-							emit(false)
-						})
-					}
-					if hashErr != nil {
-						if ctx.Err() != nil {
-							return cancelResult()
-						}
-						if remain := expectedAmt - fileRead; remain > 0 {
-							cacheHitBytes += remain
-							prog.ProcessedBytes += remain
-						}
-						prog.FullHashDone++
-						updateStage2Metrics()
-						emit(false)
-						continue
-					}
-					if remain := expectedAmt - fileRead; remain > 0 {
-						cacheHitBytes += remain
-						prog.ProcessedBytes += remain
-					}
-					fHash = h
-					if normMode == DuplicateModeFast {
-						if f.InodeKey != "" {
-							inodeFull[f.InodeKey] = fHash
-							_ = database.SaveCachedFileHash(f.InodeKey, f.Size, f.Mtime, hashAlgoFast16, fHash)
-						}
-					} else {
-						if f.InodeKey != "" {
-							inodeFull[f.InodeKey] = fHash
-							_ = database.SaveCachedFileHash(f.InodeKey, f.Size, f.Mtime, hashAlgoFullB2T, fHash)
-						}
-						f.FullHash = fHash
-						_ = database.UpdateFileHashes(f.ID, f.PartialHash, f.FullHash)
-					}
-					prog.FullHashDone++
-				}
-
 				byFull[fHash] = append(byFull[fHash], f)
 				foundNew := false
 				if !countedGroups[fHash] && len(byFull[fHash]) >= 2 && countDistinctPhysicalCopies(byFull[fHash]) >= 2 {
@@ -644,7 +545,9 @@ func FindDuplicatesWithOptions(ctx context.Context, database *db.DB, scanID int6
 	prog.EtaMs = 0
 	emit(true)
 
-	return buildDuplicateReport(scanID, minSize, normMode, false, byFull), nil
+	report := buildDuplicateReport(scanID, minSize, normMode, false, byFull)
+	report.SkippedFiles = prog.SkippedFiles
+	return report, nil
 }
 
 func buildDuplicateReport(scanID, minSize int64, mode string, partial bool, byFull map[string][]db.FileItem) *DuplicateReport {
@@ -749,28 +652,12 @@ func sampleOffsets(size int64, points int) []int64 {
 	return offsets
 }
 
-func computeSampledHash(ctx context.Context, filePath string, expectedSize int64, points int, prefix string) (string, error) {
-	f, err := os.Open(filePath)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	actualSize := info.Size()
-	if actualSize != expectedSize {
-		expectedSize = actualSize
-	}
-
+func computeSampledHash(ctx context.Context, f *os.File, expectedSize int64, points int, prefix string, buf []byte) (string, error) {
 	h, _ := blake2b.New256(nil)
 	var sizeBuf [8]byte
 	binary.LittleEndian.PutUint64(sizeBuf[:], uint64(expectedSize))
 	_, _ = h.Write(sizeBuf[:])
 
-	buf := make([]byte, partialSampleSize)
 	if expectedSize <= int64(points)*partialSampleSize {
 		for {
 			if ctx.Err() != nil {
@@ -804,156 +691,4 @@ func computeSampledHash(ctx context.Context, filePath string, expectedSize int64
 		_, _ = h.Write(buf)
 	}
 	return prefix + hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func computePartialHash(filePath string, expectedSize int64) (string, error) {
-	return computeSampledHash(context.Background(), filePath, expectedSize, partialSamplePoints, hashPrefixPartial5)
-}
-
-func computeFastSampleHash(ctx context.Context, filePath string, expectedSize int64) (string, error) {
-	return computeSampledHash(ctx, filePath, expectedSize, fastSamplePoints, hashPrefixFast16)
-}
-
-// computeFastFullHash 使用 4 MiB 顺序大块读取 + 最多 4 核并行 BLAKE2b-256 树哈希计算全文件唯一摘要。
-// 顺序单流读盘避免机械硬盘寻道抖动，多核流水线重叠哈希计算与磁盘 I/O，有界缓冲池内存上限 ~24 MiB。
-func computeFastFullHash(ctx context.Context, filePath string, onChunk func(delta int64)) (string, error) {
-	f, err := os.Open(filePath)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-
-	workers := runtime.NumCPU()
-	if workers > 4 {
-		workers = 4
-	}
-	if workers < 1 {
-		workers = 1
-	}
-
-	type hashJob struct {
-		seq  int
-		data []byte
-		n    int
-	}
-	type hashRes struct {
-		seq    int
-		digest [32]byte
-	}
-
-	poolSize := workers + 2
-	freeBufs := make(chan []byte, poolSize)
-	for i := 0; i < poolSize; i++ {
-		freeBufs <- make([]byte, fullHashChunkSize)
-	}
-
-	jobs := make(chan hashJob, poolSize)
-	results := make(chan hashRes, poolSize)
-
-	workerCtx, cancelWorkers := context.WithCancel(ctx)
-	defer cancelWorkers()
-
-	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for job := range jobs {
-				sum := blake2b.Sum256(job.data[:job.n])
-				freeBufs <- job.data
-				select {
-				case results <- hashRes{seq: job.seq, digest: sum}:
-				case <-workerCtx.Done():
-					return
-				}
-			}
-		}()
-	}
-
-	// 单独协程按序收集 worker 输出，防止结果通道满死锁
-	var digests [][32]byte
-	var resMu sync.Mutex
-	resDone := make(chan struct{})
-	go func() {
-		defer close(resDone)
-		for r := range results {
-			resMu.Lock()
-			if r.seq >= len(digests) {
-				grown := make([][32]byte, r.seq+1)
-				copy(grown, digests)
-				digests = grown
-			}
-			digests[r.seq] = r.digest
-			resMu.Unlock()
-		}
-	}()
-
-	var totalRead int64
-	var seq int
-	var readErr error
-
-	for {
-		if ctx.Err() != nil {
-			readErr = ctx.Err()
-			break
-		}
-		var buf []byte
-		select {
-		case buf = <-freeBufs:
-		case <-ctx.Done():
-			readErr = ctx.Err()
-		}
-		if readErr != nil {
-			break
-		}
-
-		n, err := io.ReadFull(f, buf)
-		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-			freeBufs <- buf
-			readErr = err
-			break
-		}
-		if n > 0 {
-			totalRead += int64(n)
-			if onChunk != nil {
-				onChunk(int64(n))
-			}
-			select {
-			case jobs <- hashJob{seq: seq, data: buf, n: n}:
-				seq++
-			case <-ctx.Done():
-				freeBufs <- buf
-				readErr = ctx.Err()
-			}
-			if readErr != nil {
-				break
-			}
-		} else {
-			freeBufs <- buf
-		}
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			break
-		}
-	}
-
-	close(jobs)
-	if readErr != nil {
-		cancelWorkers()
-	}
-	wg.Wait()
-	close(results)
-	<-resDone
-
-	if readErr != nil {
-		return "", readErr
-	}
-
-	root, _ := blake2b.New256(nil)
-	var sizeBuf [8]byte
-	binary.LittleEndian.PutUint64(sizeBuf[:], uint64(totalRead))
-	_, _ = root.Write(sizeBuf[:])
-	for i := 0; i < seq; i++ {
-		_, _ = root.Write(digests[i][:])
-	}
-	return hashPrefixFullB2T + hex.EncodeToString(root.Sum(nil)), nil
 }

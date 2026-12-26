@@ -88,7 +88,7 @@ func TestDuplicateAsyncEndpoints(t *testing.T) {
 
 	payload := make([]byte, 256*1024)
 	for i := range payload {
-		payload[i] = byte((i * 29 + 5) % 253)
+		payload[i] = byte((i*29 + 5) % 253)
 	}
 	if err := os.WriteFile(filepath.Join(scanRoot, "dup_1.bin"), payload, 0o644); err != nil {
 		t.Fatal(err)
@@ -104,7 +104,7 @@ func TestDuplicateAsyncEndpoints(t *testing.T) {
 	defer database.Close()
 
 	cfg := &config.Config{
-		Version:  "2.5.3",
+		Version:  config.DefaultVersion,
 		DataDir:  dataDir,
 		Platform: config.PlatformDocker,
 	}
@@ -187,7 +187,7 @@ func TestHardlinkFilesEndpoint(t *testing.T) {
 	const fileSize = 256 * 1024
 	payload := make([]byte, fileSize)
 	for i := range payload {
-		payload[i] = byte((i * 13 + 9) % 251)
+		payload[i] = byte((i*13 + 9) % 251)
 	}
 	srcFile := filepath.Join(scanRoot, "orig.bin")
 	dstFile := filepath.Join(scanRoot, "copy.bin")
@@ -206,7 +206,7 @@ func TestHardlinkFilesEndpoint(t *testing.T) {
 
 	t.Setenv("SCAN_PATHS", scanRoot)
 	cfg := &config.Config{
-		Version:  "2.5.3",
+		Version:  config.DefaultVersion,
 		DataDir:  dataDir,
 		Platform: config.PlatformDocker,
 	}
@@ -331,5 +331,105 @@ func TestHardlinkFilesEndpoint(t *testing.T) {
 	}
 	if symInfo, err := os.Lstat(symPath); err != nil || symInfo.Mode()&os.ModeSymlink == 0 {
 		t.Fatalf("expected symlink preserved untouched, info=%v err=%v", symInfo, err)
+	}
+}
+
+func TestVerifiedDuplicateDeletion(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("SCAN_PATHS", root)
+	a, b, c := filepath.Join(root, "a"), filepath.Join(root, "b"), filepath.Join(root, "c")
+	payload := make([]byte, 2<<20)
+	for _, p := range []string{a, b, c} {
+		if p == c {
+			payload[96<<10] = 1
+		}
+		if err := os.WriteFile(p, payload, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := &config.Config{Platform: config.PlatformDocker, DataDir: t.TempDir()}
+	d, err := db.Open(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	m := scanner.NewManager(d)
+	s := New(cfg, d, auth.New(d), m, scheduler.New(cfg, d, m), updater.New(cfg, d, m.IsRunning, nil))
+	ctx := context.Background()
+	id, err := m.ScanSync(ctx, root, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := scanner.FindDuplicatesWithOptions(ctx, d, id, 1, "fast", nil)
+	if err != nil || rep.GroupCount != 1 || rep.DuplicateFiles != 3 {
+		t.Fatalf("sample group: %+v %v", rep, err)
+	}
+	group := func(src, dst string) scanner.HardlinkGroupRequest {
+		return scanner.HardlinkGroupRequest{Source: src, Targets: []string{dst}, Hash: rep.Groups[0].Hash}
+	}
+	post := func(ctx context.Context, route string, body any) *httptest.ResponseRecorder {
+		t.Helper()
+		buf, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", route, bytes.NewReader(buf)).WithContext(ctx))
+		return rec
+	}
+	request := func(ctx context.Context, groups ...scanner.HardlinkGroupRequest) *httptest.ResponseRecorder {
+		return post(ctx, "/api/duplicates/delete", map[string]any{"scanId": id, "groups": groups})
+	}
+	if r := request(ctx, group(a, b), group(b, a)); r.Code != 400 {
+		t.Errorf("cyclic keepers: %v", r.Code)
+	}
+	if r := request(ctx, group(a, c)); r.Code != 200 || !bytes.Contains(r.Body.Bytes(), []byte(`"deleted":[]`)) {
+		t.Errorf("sample false positive: %s", r.Body.String())
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	request(cancelled, group(a, b))
+	for _, p := range []string{a, b, c} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	strict, err := scanner.FindDuplicates(ctx, d, id, 1)
+	if err != nil || strict.GroupCount != 1 || strict.DuplicateFiles != 2 {
+		t.Fatalf("strict group: %+v %v", strict, err)
+	}
+	exact := group(a, b)
+	exact.Hash = strict.Groups[0].Hash
+	// A file substituted at the same path must not inherit the user's selection.
+	original := b + ".orig"
+	if err := os.Rename(b, original); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(b, make([]byte, 2<<20), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if r := request(ctx, exact); r.Code != 200 || !bytes.Contains(r.Body.Bytes(), []byte(`"deleted":[]`)) {
+		t.Fatalf("replaced: %s", r.Body.String())
+	}
+	if _, err := os.Stat(b); err != nil {
+		t.Fatal("deleted replacement")
+	}
+	if err := os.Rename(original, b); err != nil {
+		t.Fatal(err)
+	}
+	if r := request(ctx, exact); r.Code != 200 {
+		t.Fatalf("valid: %s", r.Body.String())
+	}
+	if _, err := os.Stat(b); !os.IsNotExist(err) {
+		t.Fatal("copy was not removed")
+	}
+	if _, err := os.Stat(a); err != nil {
+		t.Fatal("missing keeper")
+	}
+	if r := post(ctx, "/api/files/delete", map[string]any{"paths": []string{c}}); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	if _, err := os.Stat(c); !os.IsNotExist(err) {
+		t.Fatal("ordinary deletion failed")
 	}
 }

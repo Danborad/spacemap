@@ -47,7 +47,7 @@ func TestScanHardlinksDuplicatesAndDeleteSync(t *testing.T) {
 	// 2. 创建内容完全相同但不同名的独立副本（应被识别为重复文件）
 	payload2 := make([]byte, 512*1024)
 	for i := range payload2 {
-		payload2[i] = byte((i * 7 + 3) % 239)
+		payload2[i] = byte((i*7 + 3) % 239)
 	}
 	dup1 := filepath.Join(subA, "archive_a.zip")
 	dup2 := filepath.Join(subB, "archive_renamed.zip")
@@ -325,7 +325,7 @@ func TestDuplicateManagerProgressAndCancel(t *testing.T) {
 
 	payload := make([]byte, 2*1024*1024)
 	for i := range payload {
-		payload[i] = byte((i * 17 + 11) % 251)
+		payload[i] = byte((i*17 + 11) % 251)
 	}
 	f1 := filepath.Join(scanRoot, "movie_a.bin")
 	f2 := filepath.Join(scanRoot, "movie_b.bin")
@@ -455,7 +455,7 @@ func TestHardlinkDuplicatesAtomicAndDBSync(t *testing.T) {
 	const fileSize = 512 * 1024
 	payload := make([]byte, fileSize)
 	for i := range payload {
-		payload[i] = byte((i * 31 + 7) % 251)
+		payload[i] = byte((i*31 + 7) % 251)
 	}
 
 	// A 为独立保留文件；B1、B2 共享同一 inode B（验证多链 inode 只有最后一个被替换时才计入释放字节）
@@ -475,7 +475,7 @@ func TestHardlinkDuplicatesAtomicAndDBSync(t *testing.T) {
 	// C1、C2 初始相同，但查重后模拟 C2 内容被外部修改，验证防误合并保护
 	payloadC := make([]byte, 256*1024)
 	for i := range payloadC {
-		payloadC[i] = byte((i * 19 + 3) % 239)
+		payloadC[i] = byte((i*19 + 3) % 239)
 	}
 	fileC1 := filepath.Join(scanRoot, "file_c1.bin")
 	fileC2 := filepath.Join(scanRoot, "file_c2.bin")
@@ -598,7 +598,7 @@ func TestHardlinkSafetyGuards(t *testing.T) {
 	const midSize = 512 * 1024
 	midPayload := make([]byte, midSize)
 	for i := range midPayload {
-		midPayload[i] = byte((i * 23 + 17) % 251)
+		midPayload[i] = byte((i*23 + 17) % 251)
 	}
 	m1 := filepath.Join(scanRoot, "m1.bin")
 	m2 := filepath.Join(scanRoot, "m2.bin")
@@ -691,7 +691,7 @@ func TestFastFullHashDeterminismAndCancel(t *testing.T) {
 	const sz = 9*1024*1024 + 12345
 	buf := make([]byte, sz)
 	for i := range buf {
-		buf[i] = byte((i * 19 + 3) % 251)
+		buf[i] = byte((i*19 + 3) % 251)
 	}
 	f1 := filepath.Join(scanRoot, "a.bin")
 	f2 := filepath.Join(scanRoot, "b.bin")
@@ -751,7 +751,7 @@ func TestDuplicateFastModeAndHardlinkAutoFullVerify(t *testing.T) {
 	const sz = 2 * 1024 * 1024
 	buf := make([]byte, sz)
 	for i := range buf {
-		buf[i] = byte((i * 41 + 9) % 253)
+		buf[i] = byte((i*41 + 9) % 253)
 	}
 	a := filepath.Join(scanRoot, "dup_a.bin")
 	b := filepath.Join(scanRoot, "dup_b.bin")
@@ -824,10 +824,10 @@ func TestDuplicatePersistentCacheAndPartialOnCancel(t *testing.T) {
 	bigBuf := make([]byte, 2*1024*1024)
 	smallBuf := make([]byte, 1*1024*1024)
 	for i := range bigBuf {
-		bigBuf[i] = byte((i * 7 + 1) % 251)
+		bigBuf[i] = byte((i*7 + 1) % 251)
 	}
 	for i := range smallBuf {
-		smallBuf[i] = byte((i * 11 + 5) % 239)
+		smallBuf[i] = byte((i*11 + 5) % 239)
 	}
 	for _, pair := range []struct {
 		name string
@@ -882,5 +882,111 @@ func TestDuplicatePersistentCacheAndPartialOnCancel(t *testing.T) {
 	_ = database.Conn().QueryRow(`SELECT COUNT(*) FROM file_hash_cache WHERE algo = 'b2t'`).Scan(&cacheCount)
 	if cacheCount != 4 {
 		t.Fatalf("expected 4 persistent b2t cache entries, got %d", cacheCount)
+	}
+}
+
+func TestStaleHashesAndLargeHardlink(t *testing.T) {
+	root := t.TempDir()
+	a, b := filepath.Join(root, "a"), filepath.Join(root, "b")
+	for _, p := range []string{a, b} {
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.Truncate(129 << 20)
+		f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	d, err := db.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	m := scanner.NewManager(d)
+	ctx := context.Background()
+	id, err := m.ScanSync(ctx, root, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := scanner.FindDuplicates(ctx, d, id, 1)
+	if err != nil || report.GroupCount != 1 {
+		t.Fatalf("initial: %+v %v", report, err)
+	}
+	before, err := os.Stat(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	f, err := os.OpenFile(b, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteAt([]byte{1}, 1<<20)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chtimes(b, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		checkID := id
+		if i == 1 {
+			checkID, err = m.ScanSync(ctx, root, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := scanner.FindDuplicates(ctx, d, checkID, 1)
+		if err != nil || got.GroupCount != 0 {
+			t.Errorf("stale cache scan %d: %+v %v", checkID, got, err)
+		}
+	}
+	if _, err = scanner.HardlinkFile(ctx, d, id, a, b, report.Groups[0].Hash); err == nil {
+		t.Error("merged different files")
+	}
+	after, err := os.Stat(b)
+	if err != nil || !os.SameFile(before, after) {
+		t.Error("target replaced")
+	}
+}
+
+func TestWideDirectoryAcrossBatches(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "wide")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const n = 2105
+	for i := 0; i < n; i++ {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprint(i)), []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Link(filepath.Join(dir, "0"), filepath.Join(root, "copy")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(root, filepath.Join(dir, "cycle")); err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	m := scanner.NewManager(d)
+	id, err := m.ScanSync(context.Background(), root, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := d.GetScanByID(id)
+	if err != nil || rec.TotalFiles != n+1 || rec.TotalFolders != 1 || rec.TotalSize != n+1 || rec.UniqueSize != n || rec.HardlinkSaved != 1 || m.Status().SkippedSymlinks != 1 {
+		t.Fatalf("summary: %+v %v", rec, err)
+	}
+	folders, _, err := d.GetDirectChildren(id, root, 10)
+	if err != nil || len(folders) != 1 || folders[0].FileCount != n || folders[0].Size != n {
+		t.Fatalf("folder totals: %+v %v", folders, err)
 	}
 }

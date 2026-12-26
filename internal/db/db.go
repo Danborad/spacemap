@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -174,12 +175,15 @@ func (d *DB) migrateSchema() error {
 			full_hash TEXT NOT NULL DEFAULT '',
 			FOREIGN KEY(scan_id) REFERENCES scans(id) ON DELETE CASCADE
 		);`,
-		`CREATE INDEX IF NOT EXISTS idx_files_scan_parent ON scan_files(scan_id, parent_path);`,
 		`CREATE INDEX IF NOT EXISTS idx_files_scan_parent_size ON scan_files(scan_id, parent_path, size DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_files_scan_size ON scan_files(scan_id, size DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_files_scan_mtime ON scan_files(scan_id, mtime ASC);`,
 		`CREATE INDEX IF NOT EXISTS idx_files_scan_type ON scan_files(scan_id, file_type);`,
-		`CREATE INDEX IF NOT EXISTS idx_files_scan_path ON scan_files(scan_id, path);`,
+		// parent_size 已覆盖 (scan_id, parent_path)。在事务中替换旧索引以复用空间。
+		`DROP INDEX IF EXISTS idx_files_scan_parent;`,
+		`DROP INDEX IF EXISTS idx_files_scan_path;`,
+		`CREATE INDEX IF NOT EXISTS idx_files_path_scan ON scan_files(path, scan_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_files_scan_inode ON scan_files(scan_id, inode_key);`,
 		`CREATE TABLE IF NOT EXISTS file_hash_cache (
 			inode_key TEXT NOT NULL,
 			size INTEGER NOT NULL,
@@ -187,13 +191,35 @@ func (d *DB) migrateSchema() error {
 			algo TEXT NOT NULL,
 			hash TEXT NOT NULL,
 			updated_at INTEGER NOT NULL,
+			mtime_ns INTEGER,
+			ctime_ns INTEGER,
 			PRIMARY KEY (inode_key, size, mtime, algo)
 		);`,
 	}
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	for _, s := range stmts {
-		if _, err := d.conn.Exec(s); err != nil {
+		if _, err := tx.Exec(s); err != nil {
 			return fmt.Errorf("初始化表结构失败: %w", err)
 		}
+	}
+	// 旧缓存只有秒级时间。新字段为 NULL 的记录不能命中，首次复算时原地更新。
+	for _, col := range []string{"mtime_ns", "ctime_ns"} {
+		var exists bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('file_hash_cache') WHERE name=?)`, col).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := tx.Exec("ALTER TABLE file_hash_cache ADD COLUMN " + col + " INTEGER"); err != nil {
+				return fmt.Errorf("升级查重缓存: %w", err)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 	// 将上次进程异常中断残留的 running 记录标记为 failed
 	_, _ = d.conn.Exec(`UPDATE scans SET status='failed', error_msg='服务异常重启导致中断', finished_at=? WHERE status='running'`, time.Now().UnixMilli())
@@ -703,16 +729,16 @@ func (d *DB) GetDirectChildren(scanID int64, dirPath string, limit int) ([]Folde
 
 // FileQuery 定义文件列表查询条件。
 type FileQuery struct {
-	ScanID        int64
-	DirPrefix     string
-	Query         string
-	FileType      string
-	MinSize       int64
-	MaxMtimeSec   int64
-	SortBy        string
-	Order         string
-	Page          int
-	PageSize      int
+	ScanID      int64
+	DirPrefix   string
+	Query       string
+	FileType    string
+	MinSize     int64
+	MaxMtimeSec int64
+	SortBy      string
+	Order       string
+	Page        int
+	PageSize    int
 }
 
 // QueryFiles 支持路径范围、关键词、类型、最小体积、修改时间筛选与排序分页。
@@ -918,9 +944,9 @@ func collectAncestors(filePath string) []string {
 }
 
 // GetDuplicateSizeCandidates 返回具有相同文件大小（且大于等于 minSize）的候选文件，按大小分组。
-func (d *DB) GetDuplicateSizeCandidates(scanID int64, minSize int64) ([]FileItem, error) {
-	rows, err := d.conn.Query(`
-		SELECT id, path, parent_path, name, ext, file_type, size, mtime, inode_key, partial_hash, full_hash
+func (d *DB) GetDuplicateSizeCandidates(ctx context.Context, scanID int64, minSize int64) ([]FileItem, error) {
+	rows, err := d.conn.QueryContext(ctx, `
+		SELECT id, path, parent_path, name, ext, file_type, size, mtime, inode_key
 		FROM scan_files
 		WHERE scan_id = ? AND size >= ? AND size IN (
 			SELECT size FROM scan_files
@@ -937,29 +963,25 @@ func (d *DB) GetDuplicateSizeCandidates(scanID int64, minSize int64) ([]FileItem
 	var out []FileItem
 	for rows.Next() {
 		var it FileItem
-		if err := rows.Scan(&it.ID, &it.Path, &it.ParentPath, &it.Name, &it.Ext, &it.FileType, &it.Size, &it.Mtime, &it.InodeKey, &it.PartialHash, &it.FullHash); err != nil {
+		if err := rows.Scan(&it.ID, &it.Path, &it.ParentPath, &it.Name, &it.Ext, &it.FileType, &it.Size, &it.Mtime, &it.InodeKey); err != nil {
 			return nil, err
 		}
 		out = append(out, it)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
-// UpdateFileHashes 缓存计算出的局部与全量哈希。
-func (d *DB) UpdateFileHashes(fileID int64, partialHash, fullHash string) error {
-	_, err := d.conn.Exec(`UPDATE scan_files SET partial_hash = ?, full_hash = ? WHERE id = ?`, partialHash, fullHash, fileID)
-	return err
+// HashKey 使用本次读取时的文件身份。旧快照行上的指纹没有精确时间，不参与复用。
+type HashKey struct {
+	InodeKey                      string
+	Size, Mtime, MtimeNS, CtimeNS int64
 }
 
-// GetCachedFileHash 查询跨扫描持久哈希缓存（按 inode_key + size + mtime + algo 精确匹配）。
-func (d *DB) GetCachedFileHash(inodeKey string, size, mtime int64, algo string) (string, error) {
-	if inodeKey == "" || algo == "" {
-		return "", nil
-	}
+func (d *DB) GetCachedFileHash(k HashKey, algo string) (string, error) {
 	var hash string
 	err := d.conn.QueryRow(
-		`SELECT hash FROM file_hash_cache WHERE inode_key = ? AND size = ? AND mtime = ? AND algo = ? LIMIT 1`,
-		inodeKey, size, mtime, algo,
+		`SELECT hash FROM file_hash_cache WHERE inode_key=? AND size=? AND mtime=? AND algo=? AND mtime_ns=? AND ctime_ns=?`,
+		k.InodeKey, k.Size, k.Mtime, algo, k.MtimeNS, k.CtimeNS,
 	).Scan(&hash)
 	if err == sql.ErrNoRows {
 		return "", nil
@@ -967,16 +989,13 @@ func (d *DB) GetCachedFileHash(inodeKey string, size, mtime int64, algo string) 
 	return hash, err
 }
 
-// SaveCachedFileHash 写入或更新跨扫描持久哈希缓存。
-func (d *DB) SaveCachedFileHash(inodeKey string, size, mtime int64, algo, hash string) error {
-	if inodeKey == "" || algo == "" || hash == "" {
-		return nil
-	}
+func (d *DB) SaveCachedFileHash(k HashKey, algo, hash string) error {
 	_, err := d.conn.Exec(
-		`INSERT INTO file_hash_cache(inode_key, size, mtime, algo, hash, updated_at) VALUES(?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(inode_key, size, mtime, algo) DO UPDATE SET hash = excluded.hash, updated_at = excluded.updated_at`,
-		inodeKey, size, mtime, algo, hash, time.Now().UnixMilli(),
-	)
+		`INSERT INTO file_hash_cache(inode_key,size,mtime,algo,hash,updated_at,mtime_ns,ctime_ns)
+         VALUES(?,?,?,?,?,?,?,?)
+         ON CONFLICT(inode_key,size,mtime,algo) DO UPDATE SET hash=excluded.hash,updated_at=excluded.updated_at,
+         mtime_ns=excluded.mtime_ns,ctime_ns=excluded.ctime_ns`,
+		k.InodeKey, k.Size, k.Mtime, algo, hash, time.Now().UnixMilli(), k.MtimeNS, k.CtimeNS)
 	return err
 }
 

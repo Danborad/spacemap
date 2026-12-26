@@ -16,6 +16,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Verify version and tag
+        run: ./scripts/check-version.sh
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:

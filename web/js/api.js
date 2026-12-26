@@ -115,7 +115,13 @@ window.SpaceAPI = (function() {
             method: 'POST',
             body: JSON.stringify({ paths })
         }),
-        hardlinkFiles: (scanId, groups) => request('/api/files/hardlink', {
+        deleteDuplicates: (scanId, groups, signal) => request('/api/duplicates/delete', {
+            method: 'POST',
+            signal,
+            body: JSON.stringify({ scanId, groups })
+        }),
+        hardlinkFiles: (scanId, groups, signal) => request('/api/files/hardlink', {
+            signal,
             method: 'POST',
             body: JSON.stringify({ scanId: scanId || 0, groups })
         }),

@@ -18,7 +18,7 @@
             } catch (e) {}
         })();
     </script>
-    <link rel="stylesheet" href="./css/style.css?v=2.5.3">
+    <link rel="stylesheet" href="./css/style.css?v=2.5.4">
     <script src="./assets/echarts.min.js"></script>
 </head>
 <body>
@@ -77,7 +77,7 @@
                         </div>
                         <div class="brand-copy">
                             <span class="brand-name">SpaceMap</span>
-                            <span id="appVersionBadge" class="version-pill">v2.5.3</span>
+                            <span id="appVersionBadge" class="version-pill">v2.5.4</span>
                         </div>
                     </div>
 
@@ -320,7 +320,7 @@
                                 <table class="data-table file-table">
                                     <thead>
                                         <tr>
-                                            <th class="col-check"><input type="checkbox" id="largeSelectAll"></th>
+                                            <th class="col-check"><label class="page-select"><input type="checkbox" id="largeSelectAll" aria-label="全选本页"><span>全选本页</span></label></th>
                                             <th class="col-name">文件名</th>
                                             <th class="col-path">所在路径</th>
                                             <th class="col-size">大小</th>
@@ -352,7 +352,7 @@
                                     </select>
                                     <select id="dupModeSelect" class="select-input" title="选择查重校验模式">
                                         <option value="full" selected>全量严格校验（多核 BLAKE2b）</option>
-                                        <option value="fast">极速多点校验（16 点采样 · 秒级）</option>
+                                        <option value="fast">极速多点校验（16 点采样）</option>
                                     </select>
                                     <button id="runDupCheckBtn" class="btn btn-neon">开始查重</button>
                                     <button id="cancelDupCheckBtn" class="btn btn-danger hidden">停止查重</button>
@@ -364,6 +364,10 @@
                                     <button id="dupBulkHardlinkBtn" class="btn btn-secondary hidden" title="将已勾选的重复副本替换为硬链接">硬链接选中</button>
                                     <button id="dupBulkDeleteBtn" class="btn btn-danger hidden">删除选中副本</button>
                                 </div>
+                            </div>
+                            <div id="dupOperation" class="table-meta hidden" role="status">
+                                <span id="dupOperationText"></span>
+                                <button id="stopDupOperation" class="btn btn-danger btn-sm">停止后续操作</button>
                             </div>
                             <div id="dupProgressBanner" class="dup-progress-card hidden">
                                 <div class="dup-progress-top">
@@ -384,7 +388,7 @@
                                 </div>
                                 <div id="dupProgPath" class="progress-path"></div>
                             </div>
-                            <div id="dupSummary" class="table-meta">按大小预筛 → 5 点 320KB 指纹 → 多核 BLAKE2b 全量校验（或 16 点极速采样），自动跳过硬链接防误删。</div>
+                            <div id="dupSummary" class="table-meta">极速采样只筛选疑似副本。删除或合并前会逐字节复核，内容不同的文件会保留。</div>
                             <div id="dupGroupsContainer" class="dup-groups"></div>
                         </div>
                     </section>
@@ -416,7 +420,7 @@
                                 <table class="data-table file-table">
                                     <thead>
                                         <tr>
-                                            <th class="col-check"><input type="checkbox" id="coldSelectAll"></th>
+                                            <th class="col-check"><label class="page-select"><input type="checkbox" id="coldSelectAll" aria-label="全选本页"><span>全选本页</span></label></th>
                                             <th class="col-name">文件名</th>
                                             <th class="col-path">所在路径</th>
                                             <th class="col-size">大小</th>
@@ -779,10 +783,10 @@
     <!-- Toast 消息容器 -->
     <div id="toastContainer" class="toast-container"></div>
 
-    <script type="module" src="./js/ugos-bridge.js?v=2.5.3"></script>
-    <script src="./js/utils.js?v=2.5.3"></script>
-    <script src="./js/api.js?v=2.5.3"></script>
-    <script src="./js/charts.js?v=2.5.3"></script>
-    <script src="./js/app.js?v=2.5.3"></script>
+    <script type="module" src="./js/ugos-bridge.js?v=2.5.4"></script>
+    <script src="./js/utils.js?v=2.5.4"></script>
+    <script src="./js/api.js?v=2.5.4"></script>
+    <script src="./js/charts.js?v=2.5.4"></script>
+    <script src="./js/app.js?v=2.5.4"></script>
 </body>
 </html>

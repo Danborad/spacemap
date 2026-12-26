@@ -25,7 +25,7 @@
             title: '重复文件',
             sub: () => '',
             tag: () => state.dupReport && state.dupReport.groupCount
-                ? `${state.dupReport.groupCount} 组 · 可释放 ${U.formatBytes(state.dupReport.reclaimableBytes)}`
+                ? `${state.dupReport.groupCount} 组 · 预计可释放 ${U.formatBytes(state.dupReport.reclaimableBytes)}`
                 : ''
         },
         coldFiles: {
@@ -83,7 +83,7 @@
         dupPollTimer: null,
         wasDupScanning: false,
         dupLiveSnap: null,
-        isHardlinking: false,
+        dupOperation: null,
 
         // 冷数据
         coldPage: 1,
@@ -359,9 +359,21 @@
     }
 
     async function refreshScansAndView() {
+        const seq = ++state.snapshotSeq;
+        if (state.overviewData?.scan.rootPath !== state.selectedRootPath) {
+            state.currentScanId = null;
+            state.overviewData = null;
+            state.scansList = [];
+            state.largeTotal = state.coldTotal = 0;
+            state.explorerChildren = null;
+            resetDuplicateReport();
+            toggleEmptyState(true, '正在读取扫描记录…');
+            updatePageHeader();
+        }
         if (!state.selectedRootPath) {
             state.scansList = [];
             state.currentScanId = null;
+            renderHistoryTable();
             state.overviewData = null;
             const platform = state.rootsData && state.rootsData.platform;
             let tip = '尚未发现可扫描目录，请前往「设置」添加或授权扫描路径。';
@@ -376,12 +388,16 @@
         }
 
         const scans = await API.listScans(state.selectedRootPath, 50);
+        if (seq !== state.snapshotSeq) return;
         state.scansList = scans || [];
-        renderHistoryTable();
 
         const latestWithDetails = state.scansList.find(s => (s.status === 'completed' || s.status === 'partial') && s.hasDetails);
         if (!latestWithDetails) {
             state.currentScanId = null;
+            state.largeTotal = state.coldTotal = 0;
+            resetDuplicateReport();
+            renderHistoryTable();
+            Charts.renderTrendChart('historyTrendChart', state.scansList);
             state.overviewData = null;
             toggleEmptyState(true, `路径「${state.selectedRootPath}」尚无完整扫描快照，点击右上角「立即扫描」开始分析。`);
             updatePageHeader();
@@ -422,32 +438,24 @@
 
     async function loadScanSnapshot(scanID) {
         const seq = ++state.snapshotSeq;
+        const ov = await API.scanOverview(scanID);
+        if (seq !== state.snapshotSeq) return;
         state.currentScanId = scanID;
         state.loadedLargeScanId = null;
         state.loadedColdScanId = null;
+        state.largeTotal = state.coldTotal = 0;
+        renderHistoryTable();
         toggleEmptyState(false);
-
-        const ov = await API.scanOverview(scanID);
-        if (seq !== state.snapshotSeq) return;
 
         state.overviewData = ov;
         state.writable = !!ov.writable;
         state.explorerPath = ov.scan.rootPath;
         state.inspectedNode = null;
         state.inspectorSelected.clear();
+        document.getElementById('inspectorList').replaceChildren();
         state.largeSelected.clear();
-        state.dupSelected.clear();
         state.coldSelected.clear();
-        state.dupReport = null;
-        document.getElementById('dupGroupsContainer').innerHTML = '';
-        document.getElementById('dupSelectKeepNewestBtn').classList.add('hidden');
-        document.getElementById('dupSelectKeepOldestBtn').classList.add('hidden');
-        document.getElementById('dupHardlinkAllBtn')?.classList.add('hidden');
-        document.getElementById('dupBulkHardlinkBtn')?.classList.add('hidden');
-        document.getElementById('dupBulkDeleteBtn').classList.add('hidden');
-        if (!state.wasDupScanning) {
-            document.getElementById('navDupCount').classList.add('hidden');
-        }
+        resetDuplicateReport();
 
         renderOverviewKPIAndSegments();
 
@@ -485,6 +493,8 @@
             await loadLargeFiles(1);
         } else if (state.view === 'coldFiles') {
             await loadColdFiles(1);
+        } else if (state.view === 'duplicates') {
+            syncDuplicateStatusOnce().catch(() => {});
         }
     }
 
@@ -498,7 +508,7 @@
             if (warnText) warnText.textContent = '';
             if (desc) document.getElementById('emptyStateDesc').textContent = desc;
             hero.classList.remove('hidden');
-            if (state.view === 'settings') {
+            if (state.view === 'settings' || (state.view === 'history' && state.scansList.length)) {
                 hero.classList.add('hidden');
                 container.classList.remove('hidden');
             } else {
@@ -673,7 +683,9 @@
         if (isLoadingExplorerDir) return;
         isLoadingExplorerDir = true;
         try {
+            const seq = state.snapshotSeq;
             const data = await API.scanChildren(state.currentScanId, dirPath, 200);
+            if (seq !== state.snapshotSeq) return;
             state.explorerChildren = data;
             state.explorerPath = data.path;
             state.inspectorSelected.clear();
@@ -701,9 +713,36 @@
         if (!folderItem || !folderItem.path || !state.currentScanId) return;
         state.inspectedNode = folderItem;
         state.inspectorSelected.clear();
-        if (rerenderChart) renderExplorerChart();
-
-        const sub = await API.scanChildren(state.currentScanId, folderItem.path, 200);
+        if (rerenderChart) {
+            if (state.chartMode === 'bar') {
+                // 保留原节点，使首次点击后的双击仍然指向同一行。
+                document.querySelectorAll('#overviewBarList .bar-row').forEach(row => {
+                    row.classList.toggle('selected', row.dataset.folderPath === folderItem.path);
+                });
+            } else {
+                renderExplorerChart();
+            }
+        }
+        const seq = state.snapshotSeq;
+        const list = document.getElementById('inspectorList');
+        list.textContent = '正在读取目录…';
+        document.getElementById('inspectorTitle').textContent = folderItem.path;
+        document.getElementById('inspectorSize').textContent = U.formatBytes(folderItem.size);
+        updateBulkBtn('inspectorBulkDeleteBtn', state.inspectorSelected);
+        syncSelectAll(list);
+        for (const id of ['inspectorDrillBtn', 'inspectorCopySmbBtn', 'inspectorOpenFileMgrBtn']) {
+            document.getElementById(id).classList.add('hidden');
+        }
+        let sub;
+        try {
+            sub = await API.scanChildren(state.currentScanId, folderItem.path, 200);
+        } catch (err) {
+            if (seq === state.snapshotSeq && state.inspectedNode === folderItem) {
+                list.textContent = err.message || '读取目录失败';
+            }
+            return;
+        }
+        if (seq !== state.snapshotSeq || state.inspectedNode !== folderItem) return;
         state.inspectorChildren = sub;
         renderInspectorPanel(folderItem.path, folderItem.size, sub.folders || [], sub.files || [], true);
     }
@@ -854,10 +893,11 @@
         ].sort((a, b) => b.size - a.size);
 
         updateBulkBtn('inspectorBulkDeleteBtn', state.inspectorSelected);
-        document.getElementById('inspectorSelectAll').checked = false;
+        listEl.scrollTop = 0;
 
         if (!rows.length) {
             listEl.innerHTML = '<div style="padding:36px 12px;text-align:center;color:var(--ink-muted);font-size:12px;">该目录为空</div>';
+            syncSelectAll(listEl);
             return;
         }
 
@@ -917,10 +957,12 @@
         listEl.querySelectorAll('[data-ins-del]').forEach(btn => {
             btn.onclick = () => confirmAndDelete([btn.dataset.insDel]);
         });
+        syncSelectAll(listEl);
         listEl.querySelectorAll('.ins-cb').forEach(cb => {
             cb.onchange = () => {
                 if (cb.checked) state.inspectorSelected.add(cb.dataset.path);
                 else state.inspectorSelected.delete(cb.dataset.path);
+                syncSelectAll(listEl);
                 updateBulkBtn('inspectorBulkDeleteBtn', state.inspectorSelected);
             };
         });
@@ -948,7 +990,7 @@
 
         container.innerHTML = crumbs.map((c, idx) => {
             const isLast = idx === crumbs.length - 1;
-            const btn = `<button class="crumb-btn ${isLast ? 'current' : ''}" data-crumb-path="${U.escapeHtml(c.path)}">${U.escapeHtml(c.label)}</button>`;
+            const btn = `<button class="crumb-btn ${isLast ? 'current' : ''}" title="${U.escapeHtml(c.path)}" data-crumb-path="${U.escapeHtml(c.path)}">${U.escapeHtml(c.label)}</button>`;
             return isLast ? btn : btn + '<span class="crumb-sep">/</span>';
         }).join('');
 
@@ -1019,6 +1061,7 @@
             barListEl.querySelectorAll('.bar-row').forEach(row => {
                 const idx = Number(row.dataset.barIdx);
                 const item = items[idx];
+                if (item?.kind === 'folder') row.dataset.folderPath = item.path;
                 row.onclick = () => {
                     if (!item) return;
                     if (item.kind === 'folder' && item.path) {
@@ -1072,11 +1115,27 @@
     // =========================================================================
     // 大文件 / 冷数据 / 重复文件 / 历史 / 设置
     // =========================================================================
+    // 全选只作用于当前可见列表。翻页或筛选时丢弃旧选择，避免删除不可见项。
+    function syncSelectAll(list) {
+        const master = list.id === 'inspectorList'
+            ? document.getElementById('inspectorSelectAll')
+            : list.closest('table').querySelector('thead input');
+        const count = list.querySelectorAll('input[type="checkbox"]').length;
+        const checked = list.querySelectorAll('input:checked').length;
+        master.disabled = count === 0;
+        master.checked = count > 0 && checked === count;
+        master.indeterminate = checked > 0 && checked < count;
+    }
+
+    let largeRequest = 0;
+    let coldRequest = 0;
     async function loadLargeFiles(page = 1) {
         if (!state.currentScanId) return;
-        state.largePage = page;
+        const seq = ++largeRequest;
+        const snapshot = state.snapshotSeq;
+        const scanId = state.currentScanId;
         const sortParts = (document.getElementById('fileSortSelect').value || 'size:desc').split(':');
-        const data = await API.scanFiles(state.currentScanId, {
+        const data = await API.scanFiles(scanId, {
             q: document.getElementById('fileSearchInput').value.trim(),
             type: document.getElementById('fileTypeSelect').value,
             minSize: document.getElementById('fileMinSizeSelect').value,
@@ -1085,7 +1144,10 @@
             page,
             pageSize: 50
         });
-        state.loadedLargeScanId = state.currentScanId;
+        if (seq !== largeRequest || snapshot !== state.snapshotSeq || scanId !== state.currentScanId) return;
+        state.largePage = page;
+        state.largeSelected.clear();
+        state.loadedLargeScanId = scanId;
         state.largeItems = data.items || [];
         state.largeTotal = data.total || 0;
         renderFileTable('largeFilesBody', 'largeFilesSummary', 'largeFilesPager', state.largeItems, state.largeTotal, page, 50, state.largeSelected, 'largeBulkDeleteBtn', loadLargeFiles);
@@ -1094,14 +1156,19 @@
 
     async function loadColdFiles(page = 1) {
         if (!state.currentScanId) return;
-        state.coldPage = page;
-        const data = await API.coldFiles(state.currentScanId, {
+        const seq = ++coldRequest;
+        const snapshot = state.snapshotSeq;
+        const scanId = state.currentScanId;
+        const data = await API.coldFiles(scanId, {
             olderThanDays: document.getElementById('coldDaysSelect').value,
             minSize: document.getElementById('coldMinSizeSelect').value,
             page,
             pageSize: 50
         });
-        state.loadedColdScanId = state.currentScanId;
+        if (seq !== coldRequest || snapshot !== state.snapshotSeq || scanId !== state.currentScanId) return;
+        state.coldPage = page;
+        state.coldSelected.clear();
+        state.loadedColdScanId = scanId;
         state.coldItems = data.items || [];
         state.coldTotal = data.total || 0;
         renderFileTable('coldFilesBody', 'coldSummary', 'coldFilesPager', state.coldItems, state.coldTotal, page, 50, state.coldSelected, 'coldBulkDeleteBtn', loadColdFiles);
@@ -1113,12 +1180,16 @@
         const summary = document.getElementById(summaryId);
         const pager = document.getElementById(pagerId);
 
+        const wrap = tbody.closest('.table-wrap');
+        wrap.scrollTop = 0;
+        wrap.scrollLeft = 0;
         summary.textContent = `共匹配 ${total.toLocaleString()} 个文件（当前第 ${page} 页）`;
         updateBulkBtn(bulkBtnId, selectedSet);
 
         if (!items.length) {
             tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--ink-muted);padding:32px;">没有符合条件的文件</td></tr>';
             pager.innerHTML = '';
+            syncSelectAll(tbody);
             return;
         }
 
@@ -1158,10 +1229,12 @@
         tbody.querySelectorAll('[data-del-path]').forEach(btn => {
             btn.onclick = () => confirmAndDelete([btn.dataset.delPath]);
         });
+        syncSelectAll(tbody);
         tbody.querySelectorAll('.row-cb').forEach(cb => {
             cb.onchange = () => {
                 if (cb.checked) selectedSet.add(cb.dataset.path);
                 else selectedSet.delete(cb.dataset.path);
+                syncSelectAll(tbody);
                 updateBulkBtn(bulkBtnId, selectedSet);
             };
         });
@@ -1172,8 +1245,31 @@
             <span class="table-meta" style="margin:0 6px;">${page} / ${totalPages}</span>
             <button class="btn btn-secondary btn-sm" ${page >= totalPages ? 'disabled' : ''} id="${pagerId}_next">下一页</button>
         `;
-        document.getElementById(`${pagerId}_prev`).onclick = () => onPageChange(page - 1);
-        document.getElementById(`${pagerId}_next`).onclick = () => onPageChange(page + 1);
+        const changePage = async target => {
+            try {
+                await onPageChange(target);
+                if (wrap.getBoundingClientRect().top < 0) summary.scrollIntoView({ block: 'start' });
+            } catch (err) {
+                U.toast('翻页失败：' + err.message, 'error');
+            }
+        };
+        document.getElementById(`${pagerId}_prev`).onclick = () => changePage(page - 1);
+        document.getElementById(`${pagerId}_next`).onclick = () => changePage(page + 1);
+    }
+
+    function resetDuplicateReport() {
+        state.dupSelected.clear();
+        state.dupReport = null;
+        document.getElementById('dupGroupsContainer').innerHTML = '';
+        document.getElementById('dupSelectKeepNewestBtn').classList.add('hidden');
+        document.getElementById('dupSelectKeepOldestBtn').classList.add('hidden');
+        document.getElementById('dupHardlinkAllBtn')?.classList.add('hidden');
+        document.getElementById('dupBulkHardlinkBtn')?.classList.add('hidden');
+        document.getElementById('dupBulkDeleteBtn').classList.add('hidden');
+        if (!state.wasDupScanning) {
+            document.getElementById('dupSummary').textContent = '极速采样只筛选疑似副本。删除或合并前会逐字节复核，内容不同的文件会保留。';
+            document.getElementById('navDupCount').classList.add('hidden');
+        }
     }
 
     function stopDupPolling() {
@@ -1225,6 +1321,10 @@
         const navBadge = document.getElementById('navDupCount');
 
         if (snap && snap.running) {
+            if (!state.wasDupScanning && snap.scanId === state.currentScanId) {
+                resetDuplicateReport();
+                updatePageHeader();
+            }
             state.wasDupScanning = true;
             state.dupLiveSnap = snap;
 
@@ -1260,7 +1360,7 @@
                 }
             }
             if (summaryEl && snap.mode === 'full' && snap.stage === 'full_hash' && Number(snap.totalBytes) > 50 * 1024 * 1024 * 1024) {
-                summaryEl.textContent = '提示：待全量校验数据超过 50 GB，如需秒级预览可点「停止查重」后切换「极速多点校验」（硬链接前仍会自动全量复核）。';
+                summaryEl.textContent = '提示：待全量校验数据超过 50 GB，如需快速预览可点「停止查重」后切换「极速多点校验」（删除或硬链接前仍会全量复核）。';
             }
             if (pathEl) pathEl.textContent = snap.currentPath || '';
             if (navBadge) {
@@ -1283,7 +1383,7 @@
             cancelProgBtn.textContent = '停止查重';
         }
         if (runBtn) {
-            runBtn.disabled = false;
+            runBtn.disabled = !!state.dupOperation;
             runBtn.textContent = '开始查重';
         }
         if (minSizeSel) minSizeSel.disabled = false;
@@ -1299,7 +1399,7 @@
                     renderDuplicates(snap.report);
                     updatePageHeader();
                     if (snap.report.groupCount > 0) {
-                        U.toast(`查重完成：发现 ${snap.report.groupCount} 组重复文件，可释放 ${U.formatBytes(snap.report.reclaimableBytes)}`, 'ok');
+                        U.toast(`查重完成：发现 ${snap.report.groupCount} 组${snap.report.mode === 'fast' ? '疑似重复' : '重复'}文件，预计可释放 ${U.formatBytes(snap.report.reclaimableBytes)}`, 'ok');
                     } else {
                         U.toast('查重完成，未发现重复文件', 'info');
                     }
@@ -1313,7 +1413,7 @@
                     state.dupSelected.clear();
                     renderDuplicates(snap.report);
                     updatePageHeader();
-                    U.toast(`已停止查重，保留已确认的 ${snap.report.groupCount} 组重复文件`, 'info');
+                    U.toast(`已停止查重，保留 ${snap.report.groupCount} 组结果`, 'info');
                 } else {
                     restoreDupNavBadge();
                     if (summaryEl) {
@@ -1327,13 +1427,23 @@
             } else {
                 restoreDupNavBadge();
             }
+        } else if (!state.dupReport && !state.dupOperation && snap?.report && snap.report.scanId === state.currentScanId) {
+            // 刷新或切回快照时，只恢复对应报告，不恢复勾选项或重复弹出提示。
+            state.dupReport = snap.report;
+            state.dupSelected.clear();
+            if (modeSel) modeSel.value = snap.report.mode;
+            if (minSizeSel && Array.from(minSizeSel.options).some(o => Number(o.value) === snap.report.minSize)) {
+                minSizeSel.value = String(snap.report.minSize);
+            }
+            renderDuplicates(snap.report);
+            updatePageHeader();
         } else {
             restoreDupNavBadge();
         }
     }
 
     async function runDuplicateCheck() {
-        if (!state.currentScanId) return;
+        if (!state.currentScanId || state.dupOperation) return;
         const minSize = Number(document.getElementById('dupMinSizeSelect').value || 1048576);
         const mode = document.getElementById('dupModeSelect')?.value || 'full';
         try {
@@ -1405,7 +1515,7 @@
         }
         if (delBtn) {
             delBtn.classList.toggle('hidden', n === 0 || !state.writable);
-            delBtn.textContent = `删除选中 (${n})`;
+            delBtn.textContent = `复核并删除 (${n})`;
         }
         if (hlAllBtn) {
             const hasGroups = !!(state.dupReport && state.dupReport.groupCount > 0);
@@ -1477,11 +1587,36 @@
         return { jobs, estimatedSavedBytes, skippedCrossDev };
     }
 
+    function startDupOperation(text) {
+        const controller = new AbortController();
+        state.dupOperation = controller;
+        document.getElementById('dupOperationText').textContent = text;
+        document.getElementById('dupOperation').classList.remove('hidden');
+        document.getElementById('stopDupOperation').onclick = () => controller.abort();
+        document.getElementById('runDupCheckBtn').disabled = true;
+        return controller.signal;
+    }
+
+    function endDupOperation() {
+        state.dupOperation = null;
+        document.getElementById('dupOperation').classList.add('hidden');
+        document.getElementById('stopDupOperation').onclick = null;
+        document.getElementById('runDupCheckBtn').disabled = state.wasDupScanning;
+    }
+
+    async function handleDupInterruption(scanId) {
+        U.toast('已请求停止。已执行的操作不会撤销，请重新查重确认结果。', 'info');
+        if (state.currentScanId === scanId) {
+            await loadScanSnapshot(scanId).catch(() => U.toast('快照刷新失败，请手动刷新', 'error'));
+        }
+    }
+
     async function confirmAndHardlinkGroups(groups, selectedSet) {
-        if (state.isHardlinking) {
-            U.toast('正在执行硬链接操作，请稍候...', 'info');
+        if (state.dupOperation || state.wasDupScanning) {
+            U.toast('请等待当前查重或清理操作完成', 'info');
             return;
         }
+        const scanId = state.currentScanId;
         if (!groups || !groups.length) return;
         if (!state.writable) {
             U.toast('当前扫描路径为只读挂载或无写入权限，无法创建硬链接', 'error');
@@ -1513,19 +1648,16 @@
         }
 
         const crossHint = skippedCrossDev > 0 ? `（另有 ${skippedCrossDev} 个跨卷文件已自动跳过）` : '';
-        const fastVerifyHint = (state.dupReport && state.dupReport.mode === 'fast')
-            ? '由于当前来自极速 16 点采样，执行前将自动对目标文件进行全量 BLAKE2b 复核，仅在 100% 一致时才会硬链接。'
-            : '';
         const ok = await U.confirmDialog({
             title: `硬链接合并 ${targetCount} 个重复副本`,
-            desc: `将使用同目录临时硬链接并原子替换，预计可节省约 ${U.formatBytes(estimatedSaved)} 物理空间${crossHint}。${fastVerifyHint}注意：硬链接共享同一份磁盘数据，后续修改任一路径的文件内容会同步影响其他链接副本，但删除其中某个路径不会影响其余副本。`,
+            desc: `将使用同目录临时硬链接并原子替换，预计可节省约 ${U.formatBytes(estimatedSaved)} 物理空间${crossHint}。每个副本都会与保留文件逐字节比对，内容不同将跳过。注意：硬链接共享同一份磁盘数据，后续修改任一路径的文件内容会同步影响其他链接副本，但删除其中某个路径不会影响其余副本。`,
             items: previewItems,
             okText: `确认硬链接 (${targetCount})`,
             okClass: 'btn-neon'
         });
-        if (!ok) return;
+        if (!ok || scanId !== state.currentScanId || state.dupOperation) return;
 
-        state.isHardlinking = true;
+        const signal = startDupOperation('正在逐字节复核并合并副本…');
         const hlAllBtn = document.getElementById('dupHardlinkAllBtn');
         const hlBulkBtn = document.getElementById('dupBulkHardlinkBtn');
         const grpBtns = Array.from(document.querySelectorAll('[data-hl-group]'));
@@ -1536,13 +1668,13 @@
         grpBtns.forEach(b => { b.disabled = true; });
 
         try {
-            const res = await API.hardlinkFiles(state.currentScanId, jobs);
+            const res = await API.hardlinkFiles(scanId, jobs, signal);
             const linked = res.linked || [];
             const skipped = res.skipped || [];
             const failed = res.failed || [];
             const savedBytes = Number(res.savedBytes) || 0;
 
-            if (linked.length > 0 && state.dupReport && Array.isArray(state.dupReport.groups)) {
+            if (scanId === state.currentScanId && linked.length > 0 && state.dupReport && Array.isArray(state.dupReport.groups)) {
                 const inodeByPath = new Map();
                 linked.forEach(it => {
                     inodeByPath.set(it.target, it.inodeKey);
@@ -1592,7 +1724,7 @@
             if (linked.length > 0) {
                 const extra = [];
                 if (skipped.length) extra.push(`跳过 ${skipped.length} 个`);
-                if (failed.length) extra.push(`失败 ${failed.length} 个`);
+                if (failed.length) extra.push(`失败 ${failed.length} 个，${failed[0].error}`);
                 const suffix = extra.length ? `（${extra.join('，')}）` : '';
                 U.toast(`成功硬链接 ${linked.length} 个副本，节省 ${U.formatBytes(savedBytes)}${suffix}`, failed.length ? 'info' : 'ok');
             } else if (failed.length > 0) {
@@ -1601,9 +1733,10 @@
                 U.toast('已跳过: ' + (skipped[0].reason || '无需重复链接'), 'info');
             }
         } catch (err) {
-            U.toast('硬链接请求失败: ' + err.message, 'error');
+            if (err.name === 'AbortError') await handleDupInterruption(scanId);
+            else U.toast('硬链接请求失败: ' + err.message, 'error');
         } finally {
-            state.isHardlinking = false;
+            endDupOperation();
             if (hlAllBtn) { hlAllBtn.disabled = false; hlAllBtn.textContent = prevAllText; }
             if (hlBulkBtn) { hlBulkBtn.disabled = false; hlBulkBtn.textContent = prevBulkText; }
             grpBtns.forEach(b => { b.disabled = false; });
@@ -1618,8 +1751,9 @@
         const keepOldBtn = document.getElementById('dupSelectKeepOldestBtn');
         const countBadge = document.getElementById('navDupCount');
 
+        const skippedNote = report?.skippedFiles ? ` · 跳过 ${report.skippedFiles} 个已变化或无法读取的文件` : '';
         if (!report || !report.groups || !report.groups.length) {
-            summary.textContent = `未发现满足阈值（≥ ${U.formatBytes(report ? report.minSize : 0)}）的内容重复文件。`;
+            summary.textContent = `未发现满足阈值（≥ ${U.formatBytes(report ? report.minSize : 0)}）的内容重复文件。${skippedNote}`;
             box.innerHTML = '<div style="padding:36px;text-align:center;color:var(--ink-muted);font-size:13px;">未发现重复文件</div>';
             keepNewBtn.classList.add('hidden');
             keepOldBtn.classList.add('hidden');
@@ -1629,11 +1763,11 @@
         }
 
         const isFastMode = report.mode === 'fast';
-        const modeNote = isFastMode ? ' · 当前为 16 点极速采样结果（硬链接前会自动全量复核）' : '';
+        const modeNote = isFastMode ? ' · 极速采样结果，删除或合并前会逐字节复核' : '';
         const partialNote = report.partial ? ' · 部分结果（已手动停止）' : '';
         countBadge.textContent = String(report.groupCount);
         countBadge.classList.remove('hidden');
-        summary.textContent = `共发现 ${report.groupCount} 组重复文件（${report.duplicateFiles} 个文件），预计可释放 ${U.formatBytes(report.reclaimableBytes)} 空间${modeNote}${partialNote}`;
+        summary.textContent = `共发现 ${report.groupCount} 组${isFastMode ? '疑似重复' : '重复'}文件（${report.duplicateFiles} 个文件），预计可释放 ${U.formatBytes(report.reclaimableBytes)} 空间${modeNote}${partialNote}${skippedNote}`;
         keepNewBtn.classList.remove('hidden');
         keepOldBtn.classList.remove('hidden');
         updateDupActionBtns();
@@ -1669,7 +1803,8 @@
                         <div class="dup-file-main">
                             <input type="checkbox" class="dup-cb" data-path="${U.escapeHtml(f.path)}" ${checked ? 'checked' : ''}>
                             <div style="min-width:0;flex:1;">
-                                <div><strong>${U.escapeHtml(f.name)}</strong>${linkedBadge} · <span style="color:var(--ink-muted)">修改于 ${U.formatTimeSec(f.mtime)}</span></div>
+                                <strong class="dup-file-name" title="${U.escapeHtml(f.name)}">${U.escapeHtml(f.name)}</strong>
+                                <div class="dup-file-meta">${linkedBadge} 修改于 ${U.formatTimeSec(f.mtime)}</div>
                                 <div class="dup-file-path" title="${U.escapeHtml(f.path)}">${U.escapeHtml(f.path)}</div>
                             </div>
                         </div>
@@ -1687,7 +1822,7 @@
                     <div class="dup-group-head">
                         <div>
                             <strong>单文件 ${U.formatBytes(g.size)}</strong> · ${g.count} 个副本 ·
-                            <span style="color:var(--amber);font-weight:700;">可释放 ${U.formatBytes(g.reclaimableBytes)}</span>
+                            <span style="color:var(--amber);font-weight:700;">预计可释放 ${U.formatBytes(g.reclaimableBytes)}</span>
                         </div>
                         <div class="dup-group-head-right">
                             <span class="dup-hash">${U.escapeHtml(formatDupHashLabel(g.hash))}</span>
@@ -1720,7 +1855,7 @@
             btn.onclick = () => openFileDetails(btn.dataset.detailPath);
         });
         box.querySelectorAll('[data-del-path]').forEach(btn => {
-            btn.onclick = () => confirmAndDelete([btn.dataset.delPath]);
+            btn.onclick = () => confirmAndDelete([btn.dataset.delPath], true);
         });
     }
 
@@ -1760,9 +1895,9 @@
                     <td>${U.formatTimeMs(s.startedAt)}${activeMark}</td>
                     <td><div class="path-cell" title="${U.escapeHtml(s.rootPath)}">${U.escapeHtml(s.rootPath)}</div></td>
                     <td><span class="badge ${stCls}">${stLabel}</span></td>
-                    <td class="col-size"><strong>${U.formatBytes(s.uniqueSize)}</strong></td>
-                    <td class="col-num">${U.formatBytes(s.hardlinkSaved)}</td>
-                    <td class="col-num">${(s.totalFiles || 0).toLocaleString()} / ${(s.totalFolders || 0).toLocaleString()}</td>
+                    <td data-label="实际占用" class="col-size"><strong>${U.formatBytes(s.uniqueSize)}</strong></td>
+                    <td data-label="硬链接省" class="col-num">${U.formatBytes(s.hardlinkSaved)}</td>
+                    <td data-label="文件 / 目录" class="col-num">${(s.totalFiles || 0).toLocaleString()} / ${(s.totalFolders || 0).toLocaleString()}</td>
                     <td class="col-act">
                         <div class="table-act-group">
                             ${s.hasDetails
@@ -2378,38 +2513,60 @@
         }
     }
 
-    async function confirmAndDelete(paths) {
+    async function confirmAndDelete(paths, duplicates = false) {
         if (!paths || !paths.length) return;
+        if (state.dupOperation) {
+            U.toast('请等待当前复核完成', 'info');
+            return;
+        }
         if (!state.writable) {
             U.toast('当前扫描路径为只读挂载或无写入权限，无法删除文件', 'error');
             return;
         }
-        let desc = '文件将直接从 NAS 硬盘上物理移除，无法进入回收站恢复，请再次核对下方文件清单：';
-        if (state.view === 'duplicates' && state.dupReport && Array.isArray(state.dupReport.groups)) {
-            const delSet = new Set(paths);
-            const deletesWholeGroup = state.dupReport.groups.some(g =>
-                Array.isArray(g.files) && g.files.length > 0 && g.files.every(f => delSet.has(f.path))
-            );
-            if (deletesWholeGroup) {
-                desc = '⚠️ 警告：您勾选了至少一组重复文件的全部副本，删除后将不留任何备份且无法恢复！请再次核对下方文件清单：';
-            } else if (state.dupReport.mode === 'fast') {
-                desc = '⚠️ 提示：当前结果来自「极速 16 点采样」，尚未执行全量字节校验。若要确保零误删，建议先点「全量复核并硬链接」或切换「全量严格校验」模式。' + desc;
+        const scanId = state.currentScanId;
+        const groups = [];
+        let items = paths;
+        let desc = '文件将从 NAS 永久删除，无法从回收站恢复。请核对下方文件清单。';
+        if (duplicates) {
+            if (state.wasDupScanning) {
+                U.toast('请等待当前查重或清理操作完成', 'info');
+                return;
             }
+            const selected = new Set(paths);
+            items = [];
+            for (const group of state.dupReport?.groups || []) {
+                const targets = group.files.filter(f => selected.has(f.path)).map(f => f.path);
+                if (!targets.length) continue;
+                const keeper = group.files.find(f => !selected.has(f.path));
+                if (!keeper) {
+                    U.toast('每组至少保留一个副本，请取消勾选要保留的文件', 'error');
+                    return;
+                }
+                groups.push({ source: keeper.path, targets, hash: group.hash });
+                targets.forEach(t => items.push(`删除 ${t}  →  保留 ${keeper.path}`));
+            }
+            if (items.length !== paths.length || state.dupReport?.scanId !== scanId) {
+                U.toast('查重结果已失效，请重新查重', 'error');
+                return;
+            }
+            desc = '系统会将每个选中的文件与保留副本逐字节比对，只删除内容一致的副本。删除后无法恢复，大文件复核可能需要较长时间。';
         }
         const ok = await U.confirmDialog({
             title: `永久删除 ${paths.length} 个文件`,
             desc,
-            items: paths,
-            okText: `确认永久删除 (${paths.length})`
+            items,
+            okText: duplicates ? `复核并删除 (${paths.length})` : `确认永久删除 (${paths.length})`
         });
-        if (!ok) return;
+        if (!ok || scanId !== state.currentScanId || state.dupOperation) return;
 
         try {
-            const res = await API.deleteFiles(paths);
+            const res = duplicates
+                ? await API.deleteDuplicates(scanId, groups, startDupOperation('正在逐字节复核并删除副本…'))
+                : await API.deleteFiles(paths);
             const okCount = (res.deleted || []).length;
             const failCount = (res.failed || []).length;
             if (okCount > 0) {
-                U.toast(`成功删除 ${okCount} 个文件` + (failCount ? `，失败 ${failCount} 个` : ''), failCount ? 'info' : 'ok');
+                U.toast(`成功删除 ${okCount} 个文件` + (failCount ? `，失败 ${failCount} 个，${res.failed[0].error}` : ''), failCount ? 'info' : 'ok');
                 (res.deleted || []).forEach(p => {
                     state.inspectorSelected.delete(p);
                     state.largeSelected.delete(p);
@@ -2424,7 +2581,10 @@
                 U.toast('删除失败: ' + reason, 'error');
             }
         } catch (err) {
-            U.toast('删除请求失败: ' + err.message, 'error');
+            if (duplicates && err.name === 'AbortError') await handleDupInterruption(scanId);
+            else U.toast('删除请求失败: ' + err.message, 'error');
+        } finally {
+            if (duplicates) endDupOperation();
         }
     }
 
@@ -2584,6 +2744,10 @@
     }
 
     function switchView(name) {
+        if (state.view !== name) {
+            document.querySelector('.main-area').scrollTop = 0;
+            window.scrollTo(0, 0);
+        }
         state.view = name;
         document.querySelectorAll('.top-nav-btn').forEach(b => b.classList.toggle('active', b.dataset.view === name));
         document.querySelectorAll('.view-panel').forEach(p => p.classList.toggle('active', p.id === `view-${name}`));
@@ -2595,6 +2759,7 @@
             document.querySelector('.view-container').classList.remove('hidden');
         }
         updatePageHeader();
+        if (name === 'history') renderHistoryTable();
         setTimeout(() => Charts.resizeAll(), 40);
 
         if (state.currentScanId) {
@@ -2617,10 +2782,7 @@
         });
 
         document.getElementById('rootSelect').onchange = async (e) => {
-            state.selectedRootPath = e.target.value;
-            localStorage.setItem('spacemap_selected_root', state.selectedRootPath);
-            updateWritableBadge();
-            await refreshScansAndView();
+            await selectRootPath(e.target.value);
         };
         document.getElementById('refreshRootsBtn').onclick = () => syncRootsOnFocus(true);
         document.querySelectorAll('.js-refresh-roots').forEach(btn => {
@@ -2729,7 +2891,7 @@
                 confirmAndHardlinkGroups(state.dupReport.groups, state.dupSelected);
             }
         };
-        document.getElementById('dupBulkDeleteBtn').onclick = () => confirmAndDelete(Array.from(state.dupSelected));
+        document.getElementById('dupBulkDeleteBtn').onclick = () => confirmAndDelete(Array.from(state.dupSelected), true);
 
         // 冷数据
         document.getElementById('coldRefreshBtn').onclick = () => loadColdFiles(1);
@@ -2916,6 +3078,11 @@
             el.onclick = () => document.getElementById(el.dataset.closeModal).classList.add('hidden');
         });
 
+        document.addEventListener('keydown', e => {
+            if (e.key !== 'Escape') return;
+            const modal = document.querySelector('.modal:not(.hidden)') || document.querySelector('.sheet-backdrop:not(.hidden)');
+            modal?.querySelector('[data-close-modal]')?.click();
+        });
         window.addEventListener('resize', () => Charts.resizeAll());
     }
 })();

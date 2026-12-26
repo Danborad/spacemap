@@ -57,6 +57,12 @@ func rejectLeafSymlink(rawPath string) error {
 	return nil
 }
 
+type deletion struct {
+	path   string
+	keeper string
+	hash   string
+}
+
 func (s *Server) handleDeleteFiles(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Paths []string `json:"paths"`
@@ -66,6 +72,47 @@ func (s *Server) handleDeleteFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	items := make([]deletion, 0, len(body.Paths))
+	for _, p := range body.Paths {
+		items = append(items, deletion{path: p})
+	}
+	s.deleteFiles(w, r, 0, items)
+}
+
+// 重复文件清理独立于普通删除，先检查整个批次，防止保留文件同时出现在删除清单中。
+func (s *Server) handleDeleteDuplicates(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ScanID int64                          `json:"scanId"`
+		Groups []scanner.HardlinkGroupRequest `json:"groups"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil || body.ScanID <= 0 || len(body.Groups) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "请提供查重快照和保留副本")
+		return
+	}
+	keepers := make(map[string]bool)
+	for _, g := range body.Groups {
+		if !filepath.IsAbs(g.Source) || filepath.Clean(g.Source) != g.Source || !scanner.IsValidDuplicateHash(g.Hash) || len(g.Targets) == 0 {
+			writeJSONError(w, http.StatusBadRequest, "缺少有效的查重分组或保留副本")
+			return
+		}
+		keepers[g.Source] = true
+	}
+	var items []deletion
+	seen := make(map[string]bool)
+	for _, g := range body.Groups {
+		for _, path := range g.Targets {
+			if !filepath.IsAbs(path) || filepath.Clean(path) != path || keepers[path] || seen[path] {
+				writeJSONError(w, http.StatusBadRequest, "删除清单无效，每组至少保留一个副本")
+				return
+			}
+			seen[path] = true
+			items = append(items, deletion{path: path, keeper: g.Source, hash: g.Hash})
+		}
+	}
+	s.deleteFiles(w, r, body.ScanID, items)
+}
+
+func (s *Server) deleteFiles(w http.ResponseWriter, r *http.Request, scanID int64, items []deletion) {
 	s.fileOpMu.Lock()
 	defer s.fileOpMu.Unlock()
 
@@ -77,7 +124,11 @@ func (s *Server) handleDeleteFiles(w http.ResponseWriter, r *http.Request) {
 	var deleted []string
 	var failed []failEntry
 
-	for _, rawPath := range body.Paths {
+	for _, item := range items {
+		if r.Context().Err() != nil {
+			break
+		}
+		rawPath := item.path
 		if err := rejectLeafSymlink(rawPath); err != nil {
 			failed = append(failed, failEntry{Path: rawPath, Error: err.Error()})
 			continue
@@ -91,7 +142,18 @@ func (s *Server) handleDeleteFiles(w http.ResponseWriter, r *http.Request) {
 			failed = append(failed, failEntry{Path: rawPath, Error: "目标目录为只读状态或当前用户无写入权限"})
 			continue
 		}
-		if err := os.Remove(resolved); err != nil {
+		if scanID > 0 {
+			keeper, _, keepErr := s.cfg.ResolveAuthorizedPath(item.keeper, saved, false, true)
+			// 扫描路径已规范化，拒绝路径别名（包括父目录软链接）。
+			if keepErr != nil || keeper != item.keeper || resolved != rawPath {
+				err = errors.New("保留副本或目标路径已变化或未获授权")
+			} else {
+				err = scanner.DeleteDuplicate(r.Context(), s.database, scanID, keeper, resolved, item.hash)
+			}
+		} else {
+			err = os.Remove(resolved)
+		}
+		if err != nil {
 			failed = append(failed, failEntry{Path: rawPath, Error: err.Error()})
 			continue
 		}
@@ -121,7 +183,7 @@ func (s *Server) handleHardlinkFiles(w http.ResponseWriter, r *http.Request) {
 		ScanID int64                          `json:"scanId"`
 		Groups []scanner.HardlinkGroupRequest `json:"groups"`
 	}
-	if err := decodeJSONBody(r, &body); err != nil || len(body.Groups) == 0 {
+	if err := decodeJSONBody(r, &body); err != nil || body.ScanID <= 0 || len(body.Groups) == 0 {
 		writeJSONError(w, http.StatusBadRequest, "请提供要创建硬链接的重复文件分组")
 		return
 	}
@@ -143,6 +205,9 @@ func (s *Server) handleHardlinkFiles(w http.ResponseWriter, r *http.Request) {
 	var totalSaved int64
 
 	for _, grp := range body.Groups {
+		if r.Context().Err() != nil {
+			break
+		}
 		if len(grp.Targets) == 0 {
 			continue
 		}
@@ -178,6 +243,9 @@ func (s *Server) handleHardlinkFiles(w http.ResponseWriter, r *http.Request) {
 		usedSources[resolvedSource] = true
 
 		for _, rawTarget := range grp.Targets {
+			if r.Context().Err() != nil {
+				break
+			}
 			if err := rejectLeafSymlink(rawTarget); err != nil {
 				failed = append(failed, scanner.HardlinkFailedItem{
 					Path:  rawTarget,

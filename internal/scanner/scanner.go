@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 )
 
 const (
+	dirBatchSize    = 256
 	batchFlushSize  = 2000
 	maxSkipSamples  = 8
 	maxSkipLogLines = 20
@@ -25,23 +27,23 @@ const (
 
 // ProgressSnapshot 描述当前正在运行的扫描进度，用于状态查询与 SSE 推送。
 type ProgressSnapshot struct {
-	Running         bool   `json:"running"`
-	ScanID          int64  `json:"scanId"`
-	RootPath        string `json:"rootPath"`
-	CurrentPath     string `json:"currentPath"`
-	ScannedFiles    int64  `json:"scannedFiles"`
-	ScannedFolders  int64  `json:"scannedFolders"`
-	ScannedSize     int64  `json:"scannedSize"`
-	UniqueSize      int64  `json:"uniqueSize"`
-	HardlinkSaved   int64  `json:"hardlinkSaved"`
-	SkippedDirs     int64  `json:"skippedDirs,omitempty"`
-	PermDeniedDirs  int64  `json:"permDeniedDirs,omitempty"`
+	Running         bool          `json:"running"`
+	ScanID          int64         `json:"scanId"`
+	RootPath        string        `json:"rootPath"`
+	CurrentPath     string        `json:"currentPath"`
+	ScannedFiles    int64         `json:"scannedFiles"`
+	ScannedFolders  int64         `json:"scannedFolders"`
+	ScannedSize     int64         `json:"scannedSize"`
+	UniqueSize      int64         `json:"uniqueSize"`
+	HardlinkSaved   int64         `json:"hardlinkSaved"`
+	SkippedDirs     int64         `json:"skippedDirs,omitempty"`
+	PermDeniedDirs  int64         `json:"permDeniedDirs,omitempty"`
 	SkippedSymlinks int64         `json:"skippedSymlinks,omitempty"`
 	LargestFileSize int64         `json:"largestFileSize,omitempty"`
 	TypeStats       []db.TypeStat `json:"typeStats,omitempty"`
 	ElapsedMs       int64         `json:"elapsedMs"`
-	Status          string `json:"status"`
-	Message         string `json:"message,omitempty"`
+	Status          string        `json:"status"`
+	Message         string        `json:"message,omitempty"`
 }
 
 // Manager 管理文件扫描生命周期、硬链接去重及 SSE 实时进度订阅。
@@ -318,7 +320,8 @@ func (m *Manager) runScan(ctx context.Context, scanID int64, rootPath string, ma
 
 	keepPartial := errors.Is(scanErr, context.Canceled) && m.keepPartial.Load()
 	if scanErr == nil || keepPartial {
-		if flushErr := m.flushBuffers(acc); flushErr != nil && scanErr == nil {
+		if flushErr := m.flushBuffers(acc); flushErr != nil {
+			keepPartial = false
 			scanErr = flushErr
 		}
 	}
@@ -343,7 +346,7 @@ func (m *Manager) runScan(ctx context.Context, scanID int64, rootPath string, ma
 		errMsg = acc.buildSkipSummary()
 	}
 
-	_ = m.database.CompleteScan(
+	if err := m.database.CompleteScan(
 		scanID,
 		rootPath,
 		status,
@@ -353,7 +356,11 @@ func (m *Manager) runScan(ctx context.Context, scanID int64, rootPath string, ma
 		acc.totalFiles,
 		acc.totalFolders,
 		errMsg,
-	)
+	); err != nil {
+		status = "failed"
+		scanErr = fmt.Errorf("保存扫描快照失败: %w", err)
+		errMsg = scanErr.Error()
+	}
 
 	m.broadcast(ProgressSnapshot{
 		Running:         false,
@@ -388,8 +395,7 @@ func (m *Manager) walkDir(ctx context.Context, acc *scanAccumulator, dirPath, pa
 	acc.currentPath = dirPath
 	m.maybeBroadcast(acc)
 
-	entries, readErr := os.ReadDir(dirPath)
-	if readErr != nil {
+	recordReadError := func(readErr error) {
 		acc.skippedDirs++
 		if errors.Is(readErr, os.ErrPermission) {
 			acc.permDeniedDirs++
@@ -401,126 +407,144 @@ func (m *Manager) walkDir(ctx context.Context, acc *scanAccumulator, dirPath, pa
 			acc.skipLogCount++
 			log.Printf("跳过无法读取目录 %s: %v", dirPath, readErr)
 		}
+	}
+	dir, err := os.OpenFile(dirPath, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		recordReadError(err)
 		return 0, 0, nil
 	}
 
+	defer dir.Close()
 	var dirSize int64
 	var dirFiles int64
 	var directSubFolders int64
 	var walkErr error
 
-	for _, ent := range entries {
-		if ctx.Err() != nil {
-			walkErr = ctx.Err()
+	// Read in filesystem order. Only one batch per active directory is retained.
+	for walkErr == nil {
+		if walkErr = ctx.Err(); walkErr != nil {
 			break
 		}
-		name := ent.Name()
-		fullPath := filepath.Join(dirPath, name)
-		typ := ent.Type()
-
-		// 跳过符号链接，防止循环引用与跨目录重复计算
-		if typ&os.ModeSymlink != 0 {
-			acc.skippedSymlinks++
-			acc.addSkipSample(fmt.Sprintf("%s (软链接已跳过)", fullPath))
-			continue
-		}
-
-		// 若底层文件系统 d_type 明确为目录，直接递归
-		if typ != 0 && ent.IsDir() {
-			directSubFolders++
-			acc.totalFolders++
-			subSize, subFiles, subErr := m.walkDir(ctx, acc, fullPath, dirPath, depth+1)
-			dirSize += subSize
-			dirFiles += subFiles
-			if subErr != nil {
-				walkErr = subErr
+		entries, readErr := dir.ReadDir(dirBatchSize)
+		for _, ent := range entries {
+			if ctx.Err() != nil {
+				walkErr = ctx.Err()
 				break
 			}
-			continue
-		}
+			name := ent.Name()
+			fullPath := filepath.Join(dirPath, name)
+			typ := ent.Type()
 
-		// 兼容 d_type == DT_UNKNOWN (typ == 0) 或普通文件：统一 Lstat 判断真实类型
-		info, statErr := os.Lstat(fullPath)
-		if statErr != nil {
-			acc.skippedFiles++
-			if errors.Is(statErr, os.ErrPermission) {
-				acc.addSkipSample(fmt.Sprintf("%s (无读取权限)", fullPath))
+			// 跳过符号链接，防止循环引用与跨目录重复计算
+			if typ&os.ModeSymlink != 0 {
+				acc.skippedSymlinks++
+				acc.addSkipSample(fmt.Sprintf("%s (软链接已跳过)", fullPath))
+				continue
 			}
-			continue
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			acc.skippedSymlinks++
-			acc.addSkipSample(fmt.Sprintf("%s (软链接已跳过)", fullPath))
-			continue
-		}
-		if info.IsDir() {
-			directSubFolders++
-			acc.totalFolders++
-			subSize, subFiles, subErr := m.walkDir(ctx, acc, fullPath, dirPath, depth+1)
-			dirSize += subSize
-			dirFiles += subFiles
-			if subErr != nil {
-				walkErr = subErr
-				break
-			}
-			continue
-		}
-		if !info.Mode().IsRegular() {
-			continue
-		}
 
-		fileSize := info.Size()
-		inodeKey := ""
-		isDuplicateLink := false
-		if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
-			inodeKey = fmt.Sprintf("%d:%d", st.Dev, st.Ino)
-			if st.Nlink > 1 {
-				if _, seen := acc.seenInodes[inodeKey]; seen {
-					isDuplicateLink = true
-				} else {
-					acc.seenInodes[inodeKey] = struct{}{}
+			// 若底层文件系统 d_type 明确为目录，直接递归
+			if typ != 0 && ent.IsDir() {
+				directSubFolders++
+				acc.totalFolders++
+				subSize, subFiles, subErr := m.walkDir(ctx, acc, fullPath, dirPath, depth+1)
+				dirSize += subSize
+				dirFiles += subFiles
+				if subErr != nil {
+					walkErr = subErr
+					break
+				}
+				continue
+			}
+
+			// 兼容 d_type == DT_UNKNOWN (typ == 0) 或普通文件：统一 Lstat 判断真实类型
+			info, statErr := os.Lstat(fullPath)
+			if statErr != nil {
+				acc.skippedFiles++
+				if errors.Is(statErr, os.ErrPermission) {
+					acc.addSkipSample(fmt.Sprintf("%s (无读取权限)", fullPath))
+				}
+				continue
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				acc.skippedSymlinks++
+				acc.addSkipSample(fmt.Sprintf("%s (软链接已跳过)", fullPath))
+				continue
+			}
+			if info.IsDir() {
+				directSubFolders++
+				acc.totalFolders++
+				subSize, subFiles, subErr := m.walkDir(ctx, acc, fullPath, dirPath, depth+1)
+				dirSize += subSize
+				dirFiles += subFiles
+				if subErr != nil {
+					walkErr = subErr
+					break
+				}
+				continue
+			}
+			if !info.Mode().IsRegular() {
+				continue
+			}
+
+			fileSize := info.Size()
+			inodeKey := ""
+			isDuplicateLink := false
+			if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+				inodeKey = fmt.Sprintf("%d:%d", st.Dev, st.Ino)
+				if st.Nlink > 1 {
+					if _, seen := acc.seenInodes[inodeKey]; seen {
+						isDuplicateLink = true
+					} else {
+						acc.seenInodes[inodeKey] = struct{}{}
+					}
 				}
 			}
-		}
 
-		acc.totalFiles++
-		acc.totalSize += fileSize
-		if isDuplicateLink {
-			acc.hardlinkSaved += fileSize
-		} else {
-			acc.uniqueSize += fileSize
-		}
-
-		dirSize += fileSize
-		dirFiles++
-
-		fileType := ClassifyFile(name)
-		if fileSize > acc.largestFileSize {
-			acc.largestFileSize = fileSize
-		}
-		acc.typeSizes[fileType] += fileSize
-		acc.typeCounts[fileType]++
-
-		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
-		acc.fileBuf = append(acc.fileBuf, db.FileItem{
-			Path:       fullPath,
-			ParentPath: dirPath,
-			Name:       name,
-			Ext:        ext,
-			FileType:   fileType,
-			Size:       fileSize,
-			Mtime:      info.ModTime().Unix(),
-			InodeKey:   inodeKey,
-		})
-
-		if len(acc.fileBuf)+len(acc.folderBuf) >= batchFlushSize {
-			if flushErr := m.flushBuffers(acc); flushErr != nil {
-				return 0, 0, flushErr
+			acc.totalFiles++
+			acc.totalSize += fileSize
+			if isDuplicateLink {
+				acc.hardlinkSaved += fileSize
+			} else {
+				acc.uniqueSize += fileSize
 			}
-		}
-		m.maybeBroadcast(acc)
-	}
 
+			dirSize += fileSize
+			dirFiles++
+
+			fileType := ClassifyFile(name)
+			if fileSize > acc.largestFileSize {
+				acc.largestFileSize = fileSize
+			}
+			acc.typeSizes[fileType] += fileSize
+			acc.typeCounts[fileType]++
+
+			ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
+			acc.fileBuf = append(acc.fileBuf, db.FileItem{
+				Path:       fullPath,
+				ParentPath: dirPath,
+				Name:       name,
+				Ext:        ext,
+				FileType:   fileType,
+				Size:       fileSize,
+				Mtime:      info.ModTime().Unix(),
+				InodeKey:   inodeKey,
+			})
+
+			if len(acc.fileBuf)+len(acc.folderBuf) >= batchFlushSize {
+				if flushErr := m.flushBuffers(acc); flushErr != nil {
+					return 0, 0, flushErr
+				}
+			}
+			m.maybeBroadcast(acc)
+		}
+
+		if readErr != nil {
+			if !errors.Is(readErr, io.EOF) {
+				recordReadError(readErr)
+			}
+			break
+		}
+	}
 	if walkErr != nil && !(errors.Is(walkErr, context.Canceled) && m.keepPartial.Load()) {
 		return 0, 0, walkErr
 	}

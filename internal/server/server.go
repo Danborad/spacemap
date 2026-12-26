@@ -76,6 +76,7 @@ func New(cfg *config.Config, database *db.DB, authMgr *auth.Manager, scanMgr *sc
 	mux.HandleFunc("POST /api/scans/{id}/duplicates/start", s.handleScanDuplicatesStart)
 	mux.HandleFunc("GET /api/duplicates/status", s.handleDuplicatesStatus)
 	mux.HandleFunc("POST /api/duplicates/cancel", s.handleDuplicatesCancel)
+	mux.HandleFunc("POST /api/duplicates/delete", s.handleDeleteDuplicates)
 	mux.HandleFunc("GET /api/scans/{id}/export", s.handleScanExport)
 
 	// 文件详情与安全删除/硬链接

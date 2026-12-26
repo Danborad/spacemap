@@ -7,6 +7,9 @@ on:
   pull_request:
     branches: [ "main", "master" ]
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -15,9 +18,19 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v4
 
-    - name: Read app version
+    - name: Verify version and tag
       id: app_version
-      run: echo "version=$(tr -d ' \r\n' < VERSION)" >> "$GITHUB_OUTPUT"
+      run: |
+        version="$(./scripts/check-version.sh)"
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+
+    - name: Run unit tests
+      run: go test ./...
 
     - name: Login to Docker Hub
       if: github.event_name != 'pull_request'
@@ -36,11 +49,14 @@ jobs:
       id: meta
       uses: docker/metadata-action@v5
       with:
-        images: ${{ secrets.DOCKERHUB_USERNAME }}/spacemap
+        images: ${{ github.event_name == 'pull_request' && 'local' || secrets.DOCKERHUB_USERNAME }}/spacemap
+        flavor: latest=false
         tags: |
-          type=raw,value=latest,enable=${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') }}
-          type=raw,value=${{ steps.app_version.outputs.version }},enable=${{ github.event_name == 'push' }}
-          type=sha,prefix=sha-,enable=${{ github.event_name == 'push' }}
+          type=ref,event=pr
+          type=raw,value=dev,enable=${{ github.event_name == 'push' && github.ref_type == 'branch' }}
+          type=sha,prefix=sha-,enable=${{ github.event_name == 'push' && github.ref_type == 'branch' }}
+          type=raw,value=latest,enable=${{ github.ref_type == 'tag' }}
+          type=raw,value=${{ steps.app_version.outputs.version }},enable=${{ github.ref_type == 'tag' }}
           type=ref,event=tag
 
     - name: Build and push Docker image
