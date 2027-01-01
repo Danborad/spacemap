@@ -3,6 +3,7 @@ set -euo pipefail
 umask 022
 here=$(cd "$(dirname "$0")" && pwd)
 arch=$1 bin=$2 version=$3 icons=$4 out=$5
+port=7080
 case "$arch" in x86_64|armv8) ;; *) exit 2 ;; esac
 [[ "$version" =~ ^([0-9]+)\.([0-9]{1,2})\.([0-9]{1,2})$ ]] || exit 2
 build=$((10#${BASH_REMATCH[1]}*10000 + 10#${BASH_REMATCH[2]}*100 + 10#${BASH_REMATCH[3]}))
@@ -22,7 +23,8 @@ for hook in preinst postinst preuninst postuninst preupgrade postupgrade; do
 done
 echo '{"defaults":{"run-as":"package"}}' > "$pkg/conf/privilege"
 echo '{}' > "$pkg/conf/resource"
-cat > "$app/ui/config" <<'JSON'
+# DSM resolves relative URLs on its own management port. Launch the service directly.
+cat > "$app/ui/config" <<JSON
 {
     ".url": {
         "com.danborad.SpaceMap": {
@@ -30,14 +32,14 @@ cat > "$app/ui/config" <<'JSON'
             "title": "SpaceMap",
             "desc": "SpaceMap",
             "icon": "images/app_{0}.png",
-            "url": "3rdparty/SpaceMap/index.html",
+            "protocol": "http",
+            "port": "$port",
+            "url": "/",
             "allUsers": false
         }
     }
 }
 JSON
-echo '<!doctype html><meta charset="utf-8"><title>SpaceMap</title><script src="launch.js"></script>' > "$app/ui/index.html"
-echo 'location.replace("http://" + location.hostname + ":7080/");' > "$app/ui/launch.js"
 tar --format=ustar --owner=0 --group=0 -czf "$pkg/package.tgz" -C "$app" bin ui
 cat > "$pkg/INFO" <<INFO
 package="SpaceMap"
@@ -51,7 +53,7 @@ description="Analyze disk usage and find duplicate files. Grant shared folder pe
 description_chs="分析存储空间、查找重复文件。请为系统内部用户 SpaceMap 授予共享文件夹权限，并在应用设置中启用访问密码。"
 startable="yes"
 adminprotocol="http"
-adminport="7080"
+adminport="$port"
 adminurl="/"
 checkport="yes"
 dsmuidir="ui"

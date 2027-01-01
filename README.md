@@ -1,4 +1,4 @@
-# SpaceMap v2.6.1 - NAS 存储空间可视化分析器
+# SpaceMap v2.6.2 - NAS 存储空间可视化分析器
 
 SpaceMap 是一款参考群晖存储空间分析器设计的轻量级 NAS 空间分析工具，采用 **Go 单二进制 + SQLite + 纯离线前端** 架构，原生支持 **飞牛 fnOS (`.fpk`)**、**威联通 QNAP (`.qpkg`)**、**绿联 UGOS Pro (`.upk`)**、**群晖 DSM 7 (`.spk`)** 与 **Docker** 部署，同时兼容 `x86_64` 与 `ARM64` 架构。
 
@@ -29,10 +29,10 @@ chmod +x scripts/build-all.sh
 ```
 
 打包产物位于 `dist/` 目录：
-- **飞牛 fnOS**：`dist/spacemap_2.6.1_x86.fpk`、`dist/spacemap_2.6.1_arm64.fpk`
-- **威联通 QNAP**：`dist/SpaceMap_2.6.1_x86_64.qpkg`、`dist/SpaceMap_2.6.1_arm_64.qpkg`
-- **绿联 UGOS Pro**：`dist/SpaceMap_2.6.1_amd64.upk`、`dist/SpaceMap_2.6.1_arm64.upk`
-- **群晖 DSM** 支持 `dist/SpaceMap_2.6.1_x86_64.spk` 和 `dist/SpaceMap_2.6.1_armv8.spk`
+- **飞牛 fnOS**：`dist/spacemap_2.6.2_x86.fpk`、`dist/spacemap_2.6.2_arm64.fpk`
+- **威联通 QNAP**：`dist/SpaceMap_2.6.2_x86_64.qpkg`、`dist/SpaceMap_2.6.2_arm_64.qpkg`
+- **绿联 UGOS Pro**：`dist/SpaceMap_2.6.2_amd64.upk`、`dist/SpaceMap_2.6.2_arm64.upk`
+- **群晖 DSM** 支持 `dist/SpaceMap_2.6.2_x86_64.spk` 和 `dist/SpaceMap_2.6.2_armv8.spk`
 - **裸二进制**：`dist/bin/spacemap-linux-amd64`、`dist/bin/spacemap-linux-arm64`
 
 ### 群晖 DSM 7 安装方式
@@ -41,6 +41,8 @@ chmod +x scripts/build-all.sh
 2. 在可信内网从套件中心打开，或访问 `http://群晖IP:7080/`。SpaceMap 使用独立的访问密码，不继承 DSM 登录状态。请先在「设置」启用访问密码，避免将端口直接暴露到公网。
 3. 在「控制面板 → 共享文件夹 → 编辑 → 权限 → 系统内部用户」选择 SpaceMap。先对需要分析的共享文件夹授予只读权限，刷新应用目录列表。删除和硬链接需要读写权限，硬链接还要求同一文件系统并满足系统的链接权限。
 4. 套件发现 `/volume数字/` 下可访问的目录，跳过系统目录、符号链接、`@eaDir`、`#recycle` 和 `#snapshot`。更新时从应用下载新版 `.spk` 并在套件中心手动覆盖安装。扫描数据位于套件的持久化 var 目录，升级前请先结束正在运行的任务。
+
+若旧版打开后在 DSM 管理端口显示“页面不存在”，可先直接访问 `http://群晖IP:7080/`。请在套件中心手动覆盖安装 v2.6.2 或更新的 `.spk`，刷新 DSM 桌面后重新打开 SpaceMap。无需卸载，旧的 `/3rdparty/SpaceMap/index.html` 书签请替换为直连地址。
 
 ### 飞牛 fnOS 安装方式
 1. 打开飞牛【应用中心】 -> 右上角【设置】 -> 【手动安装应用】，上传对应架构的 `.fpk`。
@@ -56,7 +58,7 @@ chmod +x scripts/build-all.sh
 
 ## Docker 部署
 
-`latest` 跟随正式版本，也可用 `2.6.1` 或 `v2.6.1` 固定版本。开发分支镜像使用 `dev` 或 `sha-<短提交号>`。从 2.5.3 或更早版本升级后，首次启动会重建部分索引，旧版秒级查重缓存会在下次查重时重新计算。
+`latest` 跟随正式版本，也可用 `2.6.2` 或 `v2.6.2` 固定版本。开发分支镜像使用 `dev` 或 `sha-<短提交号>`。从 2.5.3 或更早版本升级后，首次启动会重建部分索引，旧版秒级查重缓存会在下次查重时重新计算。
 
 ```yaml
 services:

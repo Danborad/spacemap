@@ -53,6 +53,10 @@ jobs:
         if: steps.check_release.outputs.skip_build != 'true'
         run: ./scripts/build-all.sh
 
+      - name: Verify DSM launchers in both packages
+        if: steps.check_release.outputs.skip_build != 'true'
+        run: python3 packaging/spk/check-launcher.py dist/*.spk
+
       - name: Create GitHub Release
         if: steps.check_release.outputs.skip_build != 'true'
         uses: softprops/action-gh-release@v2
