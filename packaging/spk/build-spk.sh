@@ -33,16 +33,22 @@ install -m 644 "$web/css/style.css" "$app/ui/css/"
 install -m 644 "$web/js"/{theme,utils,api,charts,app}.js "$app/ui/js/"
 sed -e "s/<html lang=\"zh-CN\">/<html lang=\"zh-CN\" data-dsm-port=\"$port\">/" \
     -e '/ugos-bridge.js/d' "$web/index.html" > "$app/ui/index.html"
+# DSM dispatches both .url and legacy entries to a separate browser window.
+# Register the application class under the filename DSM must load instead.
+launcher="SpaceMap-${version}.js"
+install -m 644 "$here/SpaceMap.js" "$app/ui/$launcher"
+app_class="SYNO.SDS.App.SpaceMap.Instance"
 cat > "$app/ui/config" <<JSON
 {
-    ".url": {
-        "com.danborad.SpaceMap": {
-            "type": "legacy",
+    "$launcher": {
+        "$app_class": {
+            "type": "app",
+            "appWindow": "$app_class",
             "title": "SpaceMap",
-            "desc": "SpaceMap",
             "icon": "images/app_{0}.png",
-            "url": "/webman/3rdparty/SpaceMap/index.html",
-            "allUsers": false
+            "allowMultiInstance": false,
+            "allUsers": false,
+            "hidden": false
         }
     }
 }
@@ -59,12 +65,9 @@ maintainer_url="https://github.com/Danborad/spacemap"
 description="Analyze disk usage and find duplicate files. Grant shared folder permissions to the SpaceMap system internal user."
 description_chs="分析存储空间、查找重复文件。请为系统内部用户 SpaceMap 授予共享文件夹权限，并在应用设置中启用访问密码。"
 startable="yes"
-adminprotocol="http"
-adminport="$port"
-adminurl="/"
-checkport="yes"
 dsmuidir="ui"
-dsmappname="com.danborad.SpaceMap"
+dsmappname="$app_class"
+dsmapplaunchname="$app_class"
 checksum="$(md5sum "$pkg/package.tgz" | cut -d ' ' -f1)"
 INFO
 tar --format=ustar --owner=0 --group=0 -cf "$out/SpaceMap_${version}_${arch}.spk" -C "$pkg" \

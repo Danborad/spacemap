@@ -4,14 +4,14 @@
 
 ## 版本准备
 
-同步更新 `VERSION`、`internal/config/config.go` 的 `DefaultVersion` 和 `web/index.html` 的版本徽标、CSS 与 JS 查询参数。以 2.6.3 为例，在发布前运行以下检查。
+同步更新 `VERSION`、`internal/config/config.go` 的 `DefaultVersion` 和 `web/index.html` 的版本徽标、CSS 与 JS 查询参数。以 2.6.4 为例，在发布前运行以下检查。
 
 ```bash
-GITHUB_REF=refs/tags/v2.6.3 ./scripts/check-version.sh
+GITHUB_REF=refs/tags/v2.6.4 ./scripts/check-version.sh
 go test ./...
 ```
 
-上传前运行 `python3 packaging/spk/check-launcher.py dist/*.spk`，确认两种架构的群晖桌面窗口、静态资源和 7080 服务配置正确。
+上传前运行 `python3 packaging/spk/check-launcher.py dist/*.spk`，确认两种架构都注册了 DSM 应用类、包含窗口脚本及页面资源，并保留 7080 服务。实机覆盖安装并刷新 DSM 后，从主菜单和套件中心分别打开，检查窗口可缩放、可关闭，重复打开不会新建浏览器标签。
 
 ## 自动构建
 

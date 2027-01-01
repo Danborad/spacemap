@@ -18,7 +18,7 @@ case "${1:-}" in
         if running; then exit 0; fi
         mkdir -p "$data"
         cd "$data"
-        export SYNOPKG_PKGNAME=SpaceMap DATA_DIR="$data" PORT="${SYNOPKG_PKGPORT:-7080}"
+        export SYNOPKG_PKGNAME=SpaceMap DATA_DIR="$data" PORT=7080
         "$bin" </dev/null >>"$log" 2>&1 &
         child=$!
         echo "$child" > "$pidfile"
