@@ -4,10 +4,10 @@
 
 ## 版本准备
 
-同步更新 `VERSION`、`internal/config/config.go` 的 `DefaultVersion` 和 `web/index.html` 的版本徽标、CSS 与 JS 查询参数。以 2.5.7 为例，在发布前运行以下检查。
+同步更新 `VERSION`、`internal/config/config.go` 的 `DefaultVersion` 和 `web/index.html` 的版本徽标、CSS 与 JS 查询参数。以 2.6.0 为例，在发布前运行以下检查。
 
 ```bash
-GITHUB_REF=refs/tags/v2.5.7 ./scripts/check-version.sh
+GITHUB_REF=refs/tags/v2.6.0 ./scripts/check-version.sh
 go test ./...
 ```
 
@@ -19,4 +19,4 @@ go test ./...
 | 推送 main 或 master | 测试通过后发布 dev 和 sha-短提交号 | 不触发 |
 | 推送与 VERSION 一致的 vX.Y.Z 标签 | 测试通过后发布 latest、X.Y.Z 和 vX.Y.Z | 检查已有附件，按需构建和发布套件、二进制与校验清单 |
 
-正式发布前确认标签指向已通过测试的提交。推送标签后，在 Actions 中分别核对两个工作流并检查 Release 的 9 个附件。镜像支持 linux/amd64 和 linux/arm64。开发分支推送不会覆盖正式版本标签。
+正式发布前确认标签指向已通过测试的提交。推送标签后，在 Actions 中分别核对两个工作流并检查 Release 的 11 个附件。镜像支持 linux/amd64 和 linux/arm64。开发分支推送不会覆盖正式版本标签。

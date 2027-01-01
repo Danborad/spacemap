@@ -10,12 +10,13 @@ import (
 	"strings"
 )
 
-const DefaultVersion = "2.5.7"
+const DefaultVersion = "2.6.0"
 
 // PlatformType 标识当前运行环境类型。
 type PlatformType string
 
 const (
+	PlatformDSM    PlatformType = "dsm"
 	PlatformFnOS   PlatformType = "fnos"
 	PlatformQNAP   PlatformType = "qnap"
 	PlatformUGOS   PlatformType = "ugos"
@@ -94,10 +95,13 @@ func readVersion() string {
 	return DefaultVersion
 }
 
-// DetectPlatform 自动识别飞牛、威联通、Docker 或通用 Linux 环境。
+// DetectPlatform 识别原生 NAS 套件、Docker 或通用 Linux 环境。
 func DetectPlatform() PlatformType {
 	if pathExists("/.dockerenv") || os.Getenv("DOCKER_CONTAINER") != "" {
 		return PlatformDocker
+	}
+	if os.Getenv("SYNOPKG_PKGNAME") == "SpaceMap" {
+		return PlatformDSM
 	}
 	if os.Getenv("UGAPP_DATA_DIR") != "" || os.Getenv("UGAPP_SHARED_DIR") != "" || os.Getenv("UGAPP_INSTALL_DIR") != "" {
 		return PlatformUGOS
@@ -114,6 +118,8 @@ func DetectPlatform() PlatformType {
 // Label 返回友好的中文平台名称。
 func (p PlatformType) Label() string {
 	switch p {
+	case PlatformDSM:
+		return "群晖 DSM"
 	case PlatformFnOS:
 		return "飞牛 fnOS"
 	case PlatformQNAP:
@@ -195,6 +201,10 @@ func (c *Config) DiscoverRoots() []RootEntry {
 
 	// 2. 按平台补充自动发现
 	switch c.Platform {
+	case PlatformDSM:
+		if strings.TrimSpace(c.runtimeEnv("SCAN_PATHS")) == "" {
+			discoverDSMVolumes("/", addRootNamed)
+		}
 	case PlatformFnOS:
 		// 飞牛严格遵循「应用设置 -> 访问权限」授权的文件夹（TRIM_DATA_ACCESSIBLE_PATHS），
 		// 不主动扫描系统 /vol* 挂载目录以免混入内部目录。
@@ -453,7 +463,7 @@ func (c *Config) runtimeEnv(key string) string {
 
 // IsEnvRestricted 判断当前是否由环境变量限定了扫描白名单作用域。
 func (c *Config) IsEnvRestricted() bool {
-	return strings.TrimSpace(c.runtimeEnv("TRIM_DATA_ACCESSIBLE_PATHS")) != "" ||
+	return c.Platform == PlatformDSM || strings.TrimSpace(c.runtimeEnv("TRIM_DATA_ACCESSIBLE_PATHS")) != "" ||
 		strings.TrimSpace(c.runtimeEnv("TRIM_DATA_SHARE_PATHS")) != "" ||
 		strings.TrimSpace(c.runtimeEnv("SCAN_PATHS")) != ""
 }
@@ -596,6 +606,13 @@ func (c *Config) ResolveAuthorizedPath(inputPath string, savedPaths []string, wa
 }
 
 func (c *Config) isProtectedInternalPath(realPath string) bool {
+	if c.Platform == PlatformDSM {
+		for _, part := range strings.Split(realPath, "/") {
+			if IsDSMMetadata(part) {
+				return true
+			}
+		}
+	}
 	if c.DataDir != "" {
 		if realData, err := filepath.EvalSymlinks(c.DataDir); err == nil {
 			if IsPathInside(realPath, realData) {

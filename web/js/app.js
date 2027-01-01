@@ -382,6 +382,8 @@
             let tip = '尚未发现可扫描目录，请前往「设置」添加或授权扫描路径。';
             if (platform === 'fnos') {
                 tip = '尚未检测到授权目录，请打开飞牛「应用中心 → SpaceMap 存储分析 → 应用设置 → 访问权限」添加允许访问的文件夹，保存后刷新即可。';
+            } else if (platform === 'dsm') {
+                tip = '请在群晖「控制面板 → 共享文件夹 → 编辑 → 权限 → 系统内部用户」为 SpaceMap 授予读取权限，然后刷新。';
             } else if (platform === 'ugos') {
                 tip = '尚未检测到扫描目录，请在绿联「应用中心 → SpaceMap 存储分析 → 应用设置（或应用配置）」中点击添加「扫描文件夹」或授权可访问文件夹，保存并重启应用后刷新即可。';
             }
@@ -2092,6 +2094,8 @@
         const tipEl = document.getElementById('platformPathTip');
         if (data.platform === 'fnos') {
             tipEl.textContent = '飞牛 fnOS：请在「应用中心 → SpaceMap 存储分析 → 应用设置 → 访问权限」中添加允许访问的文件夹（保存后生效）。';
+        } else if (data.platform === 'dsm') {
+            tipEl.textContent = '群晖 DSM 请在「控制面板 → 共享文件夹 → 编辑 → 权限 → 系统内部用户」为 SpaceMap 授权。分析只需读取权限，删除或硬链接需要读写权限。请先设置访问密码。';
         } else if (data.platform === 'qnap') {
             tipEl.textContent = '威联通 QNAP：已自动识别 /share 下的共享文件夹，无需繁琐路径映射。';
         } else if (data.platform === 'ugos') {
@@ -2102,6 +2106,7 @@
 
         const sourceLabel = (src) => {
             if (src === 'fnos:accessible') return '系统授权';
+            if (src === 'dsm:shared') return '群晖共享目录';
             if (src === 'ugos:shared') return '绿联授权目录';
             if (src === 'env:SCAN_PATHS' && data.platform === 'ugos') return '绿联应用配置';
             if (src && src.startsWith('env:')) return '环境变量';
@@ -2420,7 +2425,12 @@
             }
         }
 
-        if (isUGOSPackageMode) {
+        if (st.platform === 'dsm') {
+            applyBtn.classList.toggle('hidden', !st.hasUpdate);
+            applyBtn.disabled = !st.packageDownloadUrl;
+            applyBtn.title = st.selfUpdateTip || '';
+            applyBtn.textContent = st.packageDownloadUrl ? '下载群晖安装包 (.spk)' : '暂无匹配安装包';
+        } else if (isUGOSPackageMode) {
             const canDownloadPkg = writableRoots.length > 0;
             applyBtn.classList.remove('hidden');
             applyBtn.disabled = inProgress || !canDownloadPkg;
@@ -2506,6 +2516,12 @@
     async function triggerApplyUpdate() {
         const curRes = await loadUpdateStatus(false).catch(() => null);
         const st = curRes && curRes.status ? curRes.status : {};
+        if (st.platform === 'dsm') {
+            if (st.hasUpdate && /^https:\/\//i.test(st.packageDownloadUrl || '')) {
+                window.location.assign(st.packageDownloadUrl);
+            }
+            return;
+        }
         if (st.platform === 'ugos' && !st.canSelfUpdate && st.packageDownloadUrl) {
             const targetDir = document.getElementById('ugosDownloadDirSelect')?.value || '';
             try {

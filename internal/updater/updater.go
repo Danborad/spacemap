@@ -167,10 +167,20 @@ func (m *Manager) targetAssetName() string {
 	return "spacemap-linux-" + m.targetArch()
 }
 
-func (m *Manager) targetUGOSPackageName(version string) string {
+func (m *Manager) targetPackageName(version string) string {
 	clean := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(version), "v"), "V")
 	if clean == "" {
 		return ""
+	}
+	if m.cfg.Platform == config.PlatformDSM {
+		switch m.targetArch() {
+		case "amd64":
+			return "SpaceMap_" + clean + "_x86_64.spk"
+		case "arm64":
+			return "SpaceMap_" + clean + "_armv8.spk"
+		default:
+			return ""
+		}
 	}
 	return fmt.Sprintf("SpaceMap_%s_%s.upk", clean, m.targetArch())
 }
@@ -347,6 +357,9 @@ func (m *Manager) resolveExecutablePath() (string, error) {
 }
 
 func (m *Manager) detectSelfUpdateCapability() (bool, string, string) {
+	if m.cfg.Platform == config.PlatformDSM {
+		return false, "请下载与当前架构匹配的 .spk，在群晖套件中心手动安装更新", ""
+	}
 	if m.cfg.Platform == config.PlatformDocker {
 		return false, "Docker 容器环境请拉取最新镜像并重建容器完成更新", ""
 	}
@@ -817,7 +830,7 @@ func (m *Manager) Check(ctx context.Context) (UpdateStatus, error) {
 
 	var dlURL, sumURL, pkgName, pkgURL string
 	var assetSize, pkgSize int64
-	expectedPkg := strings.ToLower(m.targetUGOSPackageName(latestClean))
+	expectedPkg := strings.ToLower(m.targetPackageName(latestClean))
 	archUpkSuffix := "_" + strings.ToLower(m.targetArch()) + ".upk"
 	for _, a := range rel.Assets {
 		nameTrim := strings.TrimSpace(a.Name)
@@ -827,6 +840,8 @@ func (m *Manager) Check(ctx context.Context) (UpdateStatus, error) {
 			assetSize = a.Size
 		} else if nameLower == "checksums.txt" || nameLower == "sha256sums.txt" {
 			sumURL = a.BrowserDownloadURL
+		} else if m.cfg.Platform == config.PlatformDSM && expectedPkg != "" && nameLower == expectedPkg {
+			pkgName, pkgURL, pkgSize = nameTrim, a.BrowserDownloadURL, a.Size
 		} else if m.cfg.Platform == config.PlatformUGOS && strings.HasSuffix(nameLower, ".upk") {
 			if (expectedPkg != "" && nameLower == expectedPkg) || (pkgURL == "" && strings.HasSuffix(nameLower, archUpkSuffix)) {
 				pkgName = nameTrim
@@ -841,7 +856,12 @@ func (m *Manager) Check(ctx context.Context) (UpdateStatus, error) {
 	msg := fmt.Sprintf("当前已是最新版本 v%s", m.cfg.Version)
 	if hasUpdate {
 		state = "available"
-		if m.cfg.Platform == config.PlatformUGOS && !canUpdate && pkgURL != "" {
+		if m.cfg.Platform == config.PlatformDSM {
+			msg = fmt.Sprintf("发现新版本 v%s，请通过群晖套件中心手动安装 %s", latestClean, m.targetPackageName(latestClean))
+			if pkgURL == "" {
+				msg = "该版本暂无匹配的群晖安装包"
+			}
+		} else if m.cfg.Platform == config.PlatformUGOS && !canUpdate && pkgURL != "" {
 			msg = fmt.Sprintf("发现新版本 v%s，支持一键下载 .upk 安装包到授权共享目录", latestClean)
 		} else if dlURL != "" {
 			msg = fmt.Sprintf("发现新版本 v%s，支持直接下载热更新", latestClean)
@@ -851,7 +871,7 @@ func (m *Manager) Check(ctx context.Context) (UpdateStatus, error) {
 	}
 
 	displayTotal := assetSize
-	if m.cfg.Platform == config.PlatformUGOS && !canUpdate && pkgSize > 0 {
+	if !canUpdate && pkgSize > 0 {
 		displayTotal = pkgSize
 	}
 
@@ -943,7 +963,7 @@ func (m *Manager) fetchReleaseViaWebRedirect(ctx context.Context, repoSlug, prox
 					if tag == "" {
 						return nil, errNoReleasePublished
 					}
-					pkgAssetName := m.targetUGOSPackageName(tag)
+					pkgAssetName := m.targetPackageName(tag)
 					assets := []struct {
 						Name               string `json:"name"`
 						BrowserDownloadURL string `json:"browser_download_url"`

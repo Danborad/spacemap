@@ -1,0 +1,47 @@
+#!/bin/sh
+set -eu
+umask 077
+bin="${SYNOPKG_PKGDEST:?}/bin/spacemap"
+data="${SYNOPKG_PKGVAR:-/var/packages/SpaceMap/var}/data"
+pidfile="$data/spacemap.pid"
+log="$data/spacemap.log"
+
+running() {
+    [ -s "$pidfile" ] || return 1
+    pid=$(cat "$pidfile") || return 1
+    case "$pid" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    kill -0 "$pid" 2>/dev/null && [ "/proc/$pid/exe" -ef "$bin" ]
+}
+
+case "${1:-}" in
+    start)
+        if running; then exit 0; fi
+        mkdir -p "$data"
+        cd "$data"
+        export SYNOPKG_PKGNAME=SpaceMap DATA_DIR="$data" PORT="${SYNOPKG_PKGPORT:-7080}"
+        "$bin" </dev/null >>"$log" 2>&1 &
+        child=$!
+        echo "$child" > "$pidfile"
+        sleep 1
+        if ! running; then
+            echo "SpaceMap failed to start. Check $log" >&2
+            exit 1
+        fi
+        ;;
+    stop)
+        if running; then
+            child=$pid
+            kill -TERM "$child"
+            n=0
+            while running && [ "$pid" = "$child" ]; do
+                [ "$n" -lt 20 ] || exit 1
+                sleep 1
+                n=$((n+1))
+            done
+        fi
+        if ! running; then rm -f "$pidfile"; fi
+        ;;
+    status) running || exit 3 ;;
+    log) echo "$log" ;;
+    *) exit 1 ;;
+esac

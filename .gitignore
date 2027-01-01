@@ -4,6 +4,7 @@ dist/
 *.fpk
 *.qpkg
 *.upk
+*.spk
 /spacemap
 
 # Application Data

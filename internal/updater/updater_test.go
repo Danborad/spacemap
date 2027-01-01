@@ -530,3 +530,31 @@ func TestProxyPresetsCancelAndSpeedTest(t *testing.T) {
 		t.Fatalf("expected direct mock probe OK in TestProxies results: %+v", results)
 	}
 }
+
+func TestDSMPackageUpdate(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"tag_name":"v2.6.0","assets":[
+        {"name":"SpaceMap_2.6.0_armv8.spk","browser_download_url":"https://example.org/armv8"},
+        {"name":"SpaceMap_2.6.0_x86_64.spk","browser_download_url":"https://example.org/x86_64"},
+        {"name":"SpaceMap_2.6.0_arm64.upk","browser_download_url":"https://example.org/other"}
+        ]}`))
+	}))
+	defer srv.Close()
+	for arch, want := range map[string]string{"amd64": "x86_64", "arm64": "armv8"} {
+		cfg := &config.Config{Platform: config.PlatformDSM, DataDir: t.TempDir(), Version: "2.5.7"}
+		database, err := db.Open(cfg.DataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer database.Close()
+		mgr := New(cfg, database, func() bool { return false }, func(string) { t.Error("DSM must use Package Center") })
+		mgr.archOverride = arch
+		if _, err := mgr.SaveConfig(UpdateConfig{Repo: srv.URL + "/manifest.json"}); err != nil {
+			t.Fatal(err)
+		}
+		st, err := mgr.Check(context.Background())
+		if err != nil || st.CanSelfUpdate || !st.HasUpdate || st.PackageDownloadURL != "https://example.org/"+want {
+			t.Fatalf("%s: %+v %v", arch, st, err)
+		}
+	}
+}

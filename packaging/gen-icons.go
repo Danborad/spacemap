@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 )
 
 func main() {
@@ -23,6 +24,9 @@ func main() {
 		panic(err)
 	}
 
+	for _, size := range []int{16, 24, 32, 48, 64, 72, 256} {
+		writePNG(filepath.Join(outDir, "app_"+strconv.Itoa(size)+".png"), renderIcon(size, false))
+	}
 	writePNG(filepath.Join(outDir, "ICON.PNG"), renderIcon(64, false))
 	writePNG(filepath.Join(outDir, "ICON_256.PNG"), renderIcon(256, false))
 	writeGIF(filepath.Join(outDir, "spacemap.gif"), renderIcon(64, false))

@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"spacemap/internal/config"
 	"spacemap/internal/db"
 )
 
@@ -48,6 +49,7 @@ type ProgressSnapshot struct {
 
 // Manager 管理文件扫描生命周期、硬链接去重及 SSE 实时进度订阅。
 type Manager struct {
+	dsm      bool
 	database *db.DB
 
 	mu          sync.Mutex
@@ -61,6 +63,7 @@ type Manager struct {
 // NewManager 创建扫描管理器。
 func NewManager(database *db.DB) *Manager {
 	return &Manager{
+		dsm:         config.DetectPlatform() == config.PlatformDSM,
 		database:    database,
 		subscribers: make(map[chan ProgressSnapshot]struct{}),
 	}
@@ -432,6 +435,9 @@ func (m *Manager) walkDir(ctx context.Context, acc *scanAccumulator, dirPath, pa
 				break
 			}
 			name := ent.Name()
+			if m.dsm && config.IsDSMMetadata(name) {
+				continue
+			}
 			fullPath := filepath.Join(dirPath, name)
 			typ := ent.Type()
 

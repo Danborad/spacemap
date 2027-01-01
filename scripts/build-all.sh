@@ -29,14 +29,18 @@ echo "==> 4. 打包威联通 QNAP (.qpkg)..."
 echo "==> 5. 打包绿联 UGOS Pro (.upk)..."
 "${ROOT_DIR}/packaging/upk/build-upk.sh" "${BIN_DIR}/spacemap-linux-amd64" "${BIN_DIR}/spacemap-linux-arm64" "${VERSION}" "${ICONS_DIR}" "${DIST_DIR}"
 
-echo "==> 6. 生成 SHA-256 校验清单 (dist/checksums.txt)..."
+echo "==> 6. 打包群晖 DSM 7 (.spk)..."
+"${ROOT_DIR}/packaging/spk/build-spk.sh" x86_64 "${BIN_DIR}/spacemap-linux-amd64" "${VERSION}" "${ICONS_DIR}" "${DIST_DIR}"
+"${ROOT_DIR}/packaging/spk/build-spk.sh" armv8 "${BIN_DIR}/spacemap-linux-arm64" "${VERSION}" "${ICONS_DIR}" "${DIST_DIR}"
+
+echo "==> 7. 生成 SHA-256 校验清单 (dist/checksums.txt)..."
 (
     cd "${DIST_DIR}"
     {
         (cd bin && sha256sum spacemap-linux-amd64 spacemap-linux-arm64)
-        sha256sum ./*.fpk ./*.qpkg ./*.upk | sed 's|^\([a-f0-9]*  \)\./|\1|'
+        sha256sum ./*.fpk ./*.qpkg ./*.upk ./*.spk | sed 's|^\([a-f0-9]*  \)\./|\1|'
     } > checksums.txt
 )
 
 echo "==> 构建完成，产物列表:"
-ls -lh "${DIST_DIR}"/*.fpk "${DIST_DIR}"/*.qpkg "${DIST_DIR}"/*.upk "${DIST_DIR}/checksums.txt" "${BIN_DIR}"/*
+ls -lh "${DIST_DIR}"/*.fpk "${DIST_DIR}"/*.qpkg "${DIST_DIR}"/*.upk "${DIST_DIR}"/*.spk "${DIST_DIR}/checksums.txt" "${BIN_DIR}"/*
