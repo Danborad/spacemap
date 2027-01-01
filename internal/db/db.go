@@ -125,6 +125,23 @@ func (d *DB) migrateSchema() error {
 			token TEXT PRIMARY KEY,
 			expires_at INTEGER NOT NULL
 		);`,
+		// Independent of snapshot pruning. Pending results are unknown after a restart.
+		`CREATE TABLE IF NOT EXISTS hardlink_history (
+            id INTEGER PRIMARY KEY,
+            job_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            root_path TEXT NOT NULL,
+            time_ms INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            target TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            reason TEXT NOT NULL DEFAULT '',
+            saved_bytes INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(job_id, position)
+        );`,
+		`CREATE INDEX IF NOT EXISTS idx_link_history_root ON hardlink_history(root_path, id DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_link_pending ON hardlink_history(job_id) WHERE status='pending';`,
+		`UPDATE hardlink_history SET status='interrupted', reason='服务重启前未写入最终结果，请重新查重确认' WHERE status='pending';`,
 		`CREATE TABLE IF NOT EXISTS scans (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			root_path TEXT NOT NULL,

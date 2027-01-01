@@ -1228,3 +1228,24 @@ button, input, select { font: inherit; color: inherit; }
     .dup-file-path { white-space: nowrap; }
     .dup-controls label { margin-left: 0; }
 }
+
+/* 扫描快照和硬链接明细共用当前授权目录。 */
+#historySwitch { align-self: flex-start; }
+#historySwitch .seg-btn { font-size: 13px; padding: 7px 16px; }
+#openLinkHistory { justify-self: start; }
+.history-filters { display: flex; gap: 8px; margin-bottom: 10px; }
+.history-filters input { flex: 1; max-width: 420px; min-width: 0; }
+#linkHistorySummary { padding: 4px 0 10px; }
+.link-entry { border-top: 1px solid var(--line); padding: 15px 0; }
+.link-entry:last-child { padding-bottom: 0; }
+.link-facts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; font-size: 12px; }
+.link-facts time { color: var(--ink-sub); font-variant-numeric: tabular-nums; }
+.link-reason { color: var(--ink-main); overflow-wrap: anywhere; }
+.link-paths { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 4px 8px; margin-top: 9px; font-size: 13px; line-height: 1.5; }
+.link-paths span { color: var(--ink-muted); }
+.link-paths bdi { overflow-wrap: anywhere; user-select: text; white-space: pre-wrap; }
+@media (max-width: 600px) {
+    .history-filters { display: grid; grid-template-columns: 1fr auto; }
+    .history-filters input { grid-column: 1/-1; max-width: none; }
+    .link-paths { font-size: 12px; grid-template-columns: 38px minmax(0, 1fr); }
+}

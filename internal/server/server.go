@@ -86,6 +86,7 @@ func New(cfg *config.Config, database *db.DB, authMgr *auth.Manager, scanMgr *sc
 	mux.HandleFunc("POST /api/files/hardlink", s.handleHardlinkFiles)
 	mux.HandleFunc("POST /api/files/hardlink/start", s.handleHardlinkFiles)
 	mux.HandleFunc("GET /api/files/hardlink/status", s.handleLinkStatus)
+	mux.HandleFunc("GET /api/files/hardlink/history", s.handleLinkHistory)
 	mux.HandleFunc("POST /api/files/hardlink/cancel", s.handleLinkCancel)
 
 	// 在线检查更新、下载套件包与热重启升级

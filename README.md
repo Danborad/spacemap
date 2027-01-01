@@ -1,4 +1,4 @@
-# SpaceMap v2.6.0 - NAS 存储空间可视化分析器
+# SpaceMap v2.6.1 - NAS 存储空间可视化分析器
 
 SpaceMap 是一款参考群晖存储空间分析器设计的轻量级 NAS 空间分析工具，采用 **Go 单二进制 + SQLite + 纯离线前端** 架构，原生支持 **飞牛 fnOS (`.fpk`)**、**威联通 QNAP (`.qpkg`)**、**绿联 UGOS Pro (`.upk`)**、**群晖 DSM 7 (`.spk`)** 与 **Docker** 部署，同时兼容 `x86_64` 与 `ARM64` 架构。
 
@@ -12,6 +12,7 @@ SpaceMap 是一款参考群晖存储空间分析器设计的轻量级 NAS 空间
   - **大文件排行**：关键词搜索、类型与体积筛选、排序分页与 CSV/JSON 报告导出。
   - **重复文件清理**。大小预筛和 5 点指纹筛选后，可选多核 BLAKE2b 全量校验或 16 点极速采样。极速结果仅为疑似副本。重复文件页面删除或合并前会与保留文件逐字节比对，每组至少保留一份。普通文件删除不做查重复核。
   - **大文件查重与硬链接进度**。可筛选严格大于 2 GB 的文件。批量选择跨页保留，硬链接任务在后台逐字节复核，刷新后可继续查看进度。停止任务会保留已完成的合并。
+  - **硬链接记录**。在「历史 → 硬链接记录」按当前授权目录查看时间、源文件、目标、结果、节省空间及原因，支持路径搜索与结果筛选。记录从 v2.6.1 开始保存在本地 SQLite，删除扫描快照不会删除操作记录。服务意外中断前未能确认的结果会标为「结果未知」。
   - **冷数据清理**：快速筛出 90 天 / 180 天 / 1 年 / 2 年未修改的沉睡大文件。
 - **SSE 实时进度 & 后台定时任务**：实时展示当前扫描目录与文件数，支持随时取消及每天/每周/固定间隔自动扫描。
 - **安全保护**：默认感知挂载只读状态（`:ro` 时自动禁用删除）、批量删除二次确认清单弹窗、SQLite 持久化密码登录会话。
@@ -28,10 +29,10 @@ chmod +x scripts/build-all.sh
 ```
 
 打包产物位于 `dist/` 目录：
-- **飞牛 fnOS**：`dist/spacemap_2.6.0_x86.fpk`、`dist/spacemap_2.6.0_arm64.fpk`
-- **威联通 QNAP**：`dist/SpaceMap_2.6.0_x86_64.qpkg`、`dist/SpaceMap_2.6.0_arm_64.qpkg`
-- **绿联 UGOS Pro**：`dist/SpaceMap_2.6.0_amd64.upk`、`dist/SpaceMap_2.6.0_arm64.upk`
-- **群晖 DSM** 支持 `dist/SpaceMap_2.6.0_x86_64.spk` 和 `dist/SpaceMap_2.6.0_armv8.spk`
+- **飞牛 fnOS**：`dist/spacemap_2.6.1_x86.fpk`、`dist/spacemap_2.6.1_arm64.fpk`
+- **威联通 QNAP**：`dist/SpaceMap_2.6.1_x86_64.qpkg`、`dist/SpaceMap_2.6.1_arm_64.qpkg`
+- **绿联 UGOS Pro**：`dist/SpaceMap_2.6.1_amd64.upk`、`dist/SpaceMap_2.6.1_arm64.upk`
+- **群晖 DSM** 支持 `dist/SpaceMap_2.6.1_x86_64.spk` 和 `dist/SpaceMap_2.6.1_armv8.spk`
 - **裸二进制**：`dist/bin/spacemap-linux-amd64`、`dist/bin/spacemap-linux-arm64`
 
 ### 群晖 DSM 7 安装方式
@@ -55,7 +56,7 @@ chmod +x scripts/build-all.sh
 
 ## Docker 部署
 
-`latest` 跟随正式版本，也可用 `2.6.0` 或 `v2.6.0` 固定版本。开发分支镜像使用 `dev` 或 `sha-<短提交号>`。从 2.5.3 或更早版本升级后，首次启动会重建部分索引，旧版秒级查重缓存会在下次查重时重新计算。
+`latest` 跟随正式版本，也可用 `2.6.1` 或 `v2.6.1` 固定版本。开发分支镜像使用 `dev` 或 `sha-<短提交号>`。从 2.5.3 或更早版本升级后，首次启动会重建部分索引，旧版秒级查重缓存会在下次查重时重新计算。
 
 ```yaml
 services:

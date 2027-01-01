@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -519,4 +520,27 @@ func TestBackgroundHardlinkProgress(t *testing.T) {
 	if request("GET", "status?id="+p.ID, nil, 200).Result != nil {
 		t.Fatal("stale request received another result")
 	}
+	check := func(filter string, want int) db.HardlinkPage {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "/api/files/hardlink/history?rootPath="+url.QueryEscape(root)+filter, nil)
+		srv.Handler().ServeHTTP(rec, req)
+		var resp struct{ Data db.HardlinkPage }
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &resp) != nil || resp.Data.Total != want {
+			t.Fatal(rec.Body.String())
+		}
+		return resp.Data
+	}
+	check("&status=cancelled", 3)
+	check("&status=skipped", 1)
+	check("&status=failed&q=missing", 1)
+	if err := d.DeleteScan(id); err != nil {
+		t.Fatal(err)
+	}
+	linked := check("&status=linked", 1).Items[0]
+	if linked.Source != a || linked.Target != b || linked.SavedBytes != size || linked.TimeMs <= 0 {
+		t.Fatal(linked)
+	}
+	t.Setenv("SCAN_PATHS", t.TempDir())
+	request("GET", "history?rootPath="+url.QueryEscape(root), nil, 403)
 }

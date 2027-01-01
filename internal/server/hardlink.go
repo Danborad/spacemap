@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"log"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -10,14 +11,16 @@ import (
 	"time"
 
 	"spacemap/internal/config"
+	"spacemap/internal/db"
 	"spacemap/internal/scanner"
 )
 
 type linkResult struct {
-	Linked     []scanner.HardlinkLinkedItem  `json:"linked"`
-	Failed     []scanner.HardlinkFailedItem  `json:"failed"`
-	Skipped    []scanner.HardlinkSkippedItem `json:"skipped"`
-	SavedBytes int64                         `json:"savedBytes"`
+	HistoryError string                        `json:"historyError,omitempty"`
+	Linked       []scanner.HardlinkLinkedItem  `json:"linked"`
+	Failed       []scanner.HardlinkFailedItem  `json:"failed"`
+	Skipped      []scanner.HardlinkSkippedItem `json:"skipped"`
+	SavedBytes   int64                         `json:"savedBytes"`
 }
 
 type linkProgress struct {
@@ -60,6 +63,23 @@ func (t *linkTracker) snapshot(id string) linkProgress {
 		p.Result = nil
 	}
 	return p
+}
+
+func (s *Server) handleLinkHistory(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	q := r.URL.Query()
+	root, _, err := s.cfg.ResolveAuthorizedPath(q.Get("rootPath"), s.savedPathStrings(), true, false)
+	if err != nil {
+		writeJSONError(w, 403, "当前目录未授权或不可访问")
+		return
+	}
+	page, _ := strconv.Atoi(q.Get("page"))
+	result, err := s.database.HardlinkHistory(r.Context(), root, q.Get("status"), strings.TrimSpace(q.Get("q")), page)
+	if err != nil {
+		writeJSONError(w, 500, "读取硬链接记录失败")
+		return
+	}
+	writeJSONOk(w, result)
 }
 
 func (s *Server) handleLinkStatus(w http.ResponseWriter, r *http.Request) {
@@ -146,7 +166,7 @@ func (s *Server) handleHardlinkFiles(w http.ResponseWriter, r *http.Request) {
 	run := func() *linkResult {
 		defer s.fileOpMu.Unlock()
 		defer cancel()
-		return s.runHardlinks(ctx, body.ScanID, body.Groups)
+		return s.runHardlinks(ctx, p.ID, body.ScanID, body.Groups)
 	}
 	if async {
 		go run()
@@ -156,10 +176,69 @@ func (s *Server) handleHardlinkFiles(w http.ResponseWriter, r *http.Request) {
 	writeJSONOk(w, run())
 }
 
-func (s *Server) runHardlinks(ctx context.Context, scanID int64, groups []scanner.HardlinkGroupRequest) *linkResult {
+func (s *Server) queueLinkHistory(job string, scanID int64, groups []scanner.HardlinkGroupRequest, saved []string) string {
+	scan, err := s.database.GetScanByID(scanID)
+	if err != nil || scan == nil {
+		return "无法读取扫描快照，未执行合并"
+	}
+	root, _, err := s.cfg.ResolveAuthorizedPath(scan.RootPath, saved, true, false)
+	if err != nil || root != scan.RootPath {
+		return "扫描目录已不可用，未执行合并"
+	}
+	var records []db.HardlinkRecord
+	for _, g := range groups {
+		for _, target := range g.Targets {
+			if !config.IsPathInside(g.Source, root) || !config.IsPathInside(target, root) {
+				return "文件不在当前扫描目录内，未执行合并"
+			}
+			records = append(records, db.HardlinkRecord{Source: g.Source, Target: target})
+		}
+	}
+	if err = s.database.QueueHardlinks(job, root, records); err != nil {
+		log.Printf("写入硬链接记录失败: %v", err)
+		return "无法保存操作记录，未执行合并"
+	}
+	return ""
+}
+
+func (s *Server) runHardlinks(ctx context.Context, job string, scanID int64, groups []scanner.HardlinkGroupRequest) *linkResult {
 	t := &s.links
 	saved := s.savedPathStrings()
 	result := &linkResult{Linked: []scanner.HardlinkLinkedItem{}, Skipped: []scanner.HardlinkSkippedItem{}, Failed: []scanner.HardlinkFailedItem{}}
+	result.HistoryError = s.queueLinkHistory(job, scanID, groups, saved)
+	if result.HistoryError == "" {
+		s.processHardlinks(ctx, job, scanID, groups, saved, result)
+		if ctx.Err() != nil && result.HistoryError == "" {
+			if err := s.database.CancelPendingHardlinks(job); err != nil {
+				log.Printf("更新硬链接取消记录失败: %v", err)
+				result.HistoryError = "无法保存停止状态，请重新查重确认"
+			}
+		}
+	} else {
+		for _, g := range groups {
+			for _, target := range g.Targets {
+				result.Failed = append(result.Failed, scanner.HardlinkFailedItem{Path: target, Error: result.HistoryError})
+			}
+		}
+	}
+	if len(result.Linked) > 0 && s.dupMgr != nil {
+		s.dupMgr.ClearReport()
+	}
+	t.mu.Lock()
+	p := &t.progress
+	p.Failed = len(result.Failed)
+	p.Cancelled = ctx.Err() != nil && p.Linked+p.Failed+p.Skipped < p.Total
+	p.Running, p.Stopping, p.Current = false, false, ""
+	p.ElapsedMs = time.Since(t.started).Milliseconds()
+	p.Result = result
+	close(t.done)
+	t.mu.Unlock()
+	return result
+}
+
+func (s *Server) processHardlinks(ctx context.Context, job string, scanID int64, groups []scanner.HardlinkGroupRequest, saved []string, result *linkResult) {
+	t := &s.links
+	pos := 0
 	sources := make(map[string]bool)
 	seen := make(map[string]bool)
 	type sourceInfo struct {
@@ -201,10 +280,13 @@ func (s *Server) runHardlinks(ctx context.Context, scanID int64, groups []scanne
 			if ctx.Err() != nil {
 				break
 			}
+			status, reason, savedBytes := "failed", "", int64(0)
 			fail := func(msg string) {
+				reason = msg
 				result.Failed = append(result.Failed, scanner.HardlinkFailedItem{Path: raw, Error: msg})
 			}
 			skip := func(msg string) {
+				status, reason = "skipped", msg
 				result.Skipped = append(result.Skipped, scanner.HardlinkSkippedItem{Path: raw, Reason: msg})
 			}
 			if src.problem != "" {
@@ -242,10 +324,13 @@ func (s *Server) runHardlinks(ctx context.Context, scanID int64, groups []scanne
 							_ = s.database.UpdateHardlinkedFileInScans(target, outcome.OldInodeKey, outcome.InodeKey)
 							result.Linked = append(result.Linked, scanner.HardlinkLinkedItem{Source: src.path, Target: target, Size: outcome.Size, InodeKey: outcome.InodeKey})
 							result.SavedBytes += outcome.SavedBytes
+							status, savedBytes = "linked", outcome.SavedBytes
 						}
 					}
 				}
 			}
+			err := s.database.FinishHardlink(job, pos, status, reason, savedBytes)
+			pos++
 			finishedBytes += src.size
 			t.mu.Lock()
 			p := &t.progress
@@ -253,18 +338,11 @@ func (s *Server) runHardlinks(ctx context.Context, scanID int64, groups []scanne
 			p.ProcessedBytes = finishedBytes
 			p.Linked, p.Failed, p.Skipped, p.SavedBytes = len(result.Linked), len(result.Failed), len(result.Skipped), result.SavedBytes
 			t.mu.Unlock()
+			if err != nil {
+				log.Printf("保存硬链接结果失败: %v", err)
+				result.HistoryError = "保存结果失败，已停止后续合并，请重新查重确认"
+				return
+			}
 		}
 	}
-	if len(result.Linked) > 0 && s.dupMgr != nil {
-		s.dupMgr.ClearReport()
-	}
-	t.mu.Lock()
-	p := &t.progress
-	p.Cancelled = ctx.Err() != nil && p.Linked+p.Failed+p.Skipped < p.Total
-	p.Running, p.Stopping, p.Current = false, false, ""
-	p.ElapsedMs = time.Since(t.started).Milliseconds()
-	p.Result = result
-	close(t.done)
-	t.mu.Unlock()
-	return result
 }

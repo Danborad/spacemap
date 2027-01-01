@@ -38,7 +38,7 @@
             kicker: 'HISTORY',
             title: '历史记录',
             sub: () => '',
-            tag: () => state.scansList.length ? `${state.scansList.length} 条` : ''
+            tag: () => !state.showLinks && state.scansList.length ? `${state.scansList.length} 条` : ''
         },
         settings: {
             kicker: 'SETTINGS',
@@ -60,6 +60,7 @@
         loadedColdScanId: null,
         overviewData: null,
         scansList: [],
+        showLinks: false,
         writable: false,
 
         // 柱状图 / 树图与节点检查器联动状态
@@ -143,6 +144,7 @@
     }
 
     function updatePageHeader() {
+        dupEl('exportCsvBtn').parentElement.classList.toggle('hidden', state.view === 'history' && state.showLinks);
         const meta = PAGE_META[state.view] || PAGE_META.overview;
         const kickerEl = document.getElementById('pageHeroKicker');
         const titleEl = document.getElementById('pageHeroTitle');
@@ -363,6 +365,7 @@
 
     async function refreshScansAndView() {
         const seq = ++state.snapshotSeq;
+        if (state.view === 'history' && state.showLinks) loadLinkHistory();
         if (state.overviewData?.scan.rootPath !== state.selectedRootPath) {
             state.currentScanId = null;
             state.overviewData = null;
@@ -513,7 +516,7 @@
             if (warnText) warnText.textContent = '';
             if (desc) document.getElementById('emptyStateDesc').textContent = desc;
             hero.classList.remove('hidden');
-            if (state.view === 'settings' || (state.view === 'history' && state.scansList.length)) {
+            if (state.view === 'settings' || state.view === 'history') {
                 hero.classList.add('hidden');
                 container.classList.remove('hidden');
             } else {
@@ -1635,8 +1638,9 @@
         const card = dupEl('linkCard');
         card.classList.remove('hidden');
         card.classList.toggle('link-live', p.running);
+        dupEl('openLinkHistory').classList.toggle('hidden', p.running || p.scanId !== state.currentScanId);
         const label = p.running ? (p.stopping ? '正在停止' : p.current ? '硬链接 · 逐字节复核' : '正在准备硬链接')
-            : p.cancelled ? '硬链接已停止' : p.failed ? '硬链接结束，部分文件未合并' : '硬链接完成';
+            : p.result?.historyError ? '操作记录异常' : p.cancelled ? '硬链接已停止' : p.failed ? '硬链接结束，部分文件未合并' : '硬链接完成';
         dupEl('linkStage').textContent = label + (p.scanId === state.currentScanId ? '' : '（其他快照）');
         dupEl('linkPct').textContent = pct.toFixed(1) + '%';
         dupEl('linkBar').style.width = pct + '%';
@@ -1648,7 +1652,7 @@
             : speed && p.elapsedMs >= 1000 && remaining ? '预计剩余 ' + U.formatDuration(Math.ceil(remaining / speed) * 1000) : '正在估算用时';
         dupEl('linkSaved').textContent = U.formatBytes(p.savedBytes);
         const counts = '已合并 ' + p.linked + ' · 跳过 ' + p.skipped + ' · 失败 ' + p.failed;
-        const detail = p.running ? p.current : p.result?.failed[0]?.error || p.result?.skipped[0]?.reason;
+        const detail = p.running ? p.current : p.result?.historyError || p.result?.failed[0]?.error || p.result?.skipped[0]?.reason;
         const line = dupEl('linkCurrent');
         line.textContent = counts;
         if (detail) {
@@ -1718,6 +1722,7 @@
         }
         sessionStorage.removeItem('spacemap_link_id');
         await applyLinkResult(p.scanId, p.result);
+        if (state.view === 'history' && state.showLinks) loadLinkHistory();
         if (state.view !== 'duplicates') U.toast(dupEl('linkStage').textContent + '，已合并 ' + p.linked + ' 个副本', 'info');
         if (p.cancelled) U.toast('已停止，已完成的硬链接仍然保留', 'info');
     }
@@ -2016,6 +2021,80 @@
             });
         });
         renderDuplicates(state.dupReport);
+    }
+
+    const historyBadges = {
+        linked: ['已合并', 'badge-ok'],
+        skipped: ['已跳过', 'badge-neutral'],
+        failed: ['失败', 'badge-danger'],
+        cancelled: ['已取消', 'badge-neutral'],
+        pending: ['待确认', 'badge-warn'],
+        interrupted: ['结果未知', 'badge-warn']
+    };
+    let historySeq = 0;
+    let historyTimer;
+    let historyPage = 1;
+
+    function setHistoryMode(links) {
+        state.showLinks = links;
+        dupEl('linkHistory').classList.toggle('hidden', !links);
+        document.querySelectorAll('#view-history .scan-history').forEach(el => el.classList.toggle('hidden', links));
+        for (const [id, pressed] of [['showLinkHistory', links], ['showScanHistory', !links]]) {
+            dupEl(id).classList.toggle('active', pressed);
+            dupEl(id).setAttribute('aria-pressed', String(pressed));
+        }
+        updatePageHeader();
+        if (links && state.view === 'history') loadLinkHistory();
+        else if (!links) {
+            Charts.renderTrendChart('historyTrendChart', state.scansList);
+            Charts.resizeAll();
+        }
+    }
+
+    async function loadLinkHistory(page = 1) {
+        clearTimeout(historyTimer);
+        const seq = ++historySeq;
+        const root = state.selectedRootPath;
+        const list = dupEl('linkHistoryList');
+        const summary = dupEl('linkHistorySummary');
+        const pager = dupEl('linkHistoryPager');
+        list.replaceChildren();
+        pager.classList.add('hidden');
+        summary.textContent = root ? '正在读取记录…' : '请先授权并选择共享目录。';
+        if (!root) return;
+        const status = dupEl('linkFilter').value;
+        const q = dupEl('linkQuery').value.trim();
+        try {
+            const res = await API.hardlinkHistory({rootPath: root, page, status, q});
+            if (seq !== historySeq || root !== state.selectedRootPath) return;
+            historyPage = res.page;
+            if (!res.total) {
+                summary.textContent = status || q ? '没有匹配的记录，请调整搜索条件。' : '此目录暂无硬链接记录。仅记录从 v2.6.1 起在 SpaceMap 中执行的合并。';
+                return;
+            }
+            summary.textContent = '当前目录 · ' + res.total + ' 条记录 · 按任务从新到旧排列';
+            list.innerHTML = res.items.map(item => {
+                const [label, badge] = historyBadges[item.status] || historyBadges.interrupted;
+                const detail = item.status === 'linked' ? '节省 ' + U.formatBytes(item.savedBytes) : item.reason;
+                return `<article class="link-entry">
+                    <div class="link-facts">
+                        <span class="badge ${badge}">${label}</span>
+                        <time>${U.formatTimeMs(item.timeMs)}</time>
+                        ${detail ? `<span class="link-reason">${U.escapeHtml(detail)}</span>` : ''}
+                    </div>
+                    <div class="link-paths">
+                        <span>源文件</span><bdi>${U.escapeHtml(item.source)}</bdi>
+                        <span>目标</span><bdi>${U.escapeHtml(item.target)}</bdi>
+                    </div>
+                </article>`;
+            }).join('');
+            pager.classList.toggle('hidden', res.pages <= 1);
+            dupEl('linkPage').textContent = res.page + ' / ' + res.pages;
+            dupEl('linkPrev').disabled = res.page <= 1;
+            dupEl('linkNext').disabled = res.page >= res.pages;
+        } catch (err) {
+            if (seq === historySeq) summary.textContent = err.message;
+        }
     }
 
     function renderHistoryTable() {
@@ -2918,7 +2997,10 @@
             document.querySelector('.view-container').classList.remove('hidden');
         }
         updatePageHeader();
-        if (name === 'history') renderHistoryTable();
+        if (name === 'history') {
+            renderHistoryTable();
+            if (state.showLinks) loadLinkHistory();
+        }
         setTimeout(() => Charts.resizeAll(), 40);
 
         if (state.currentScanId) {
@@ -3051,6 +3133,26 @@
             }
         };
         document.getElementById('dupBulkDeleteBtn').onclick = () => confirmAndDelete(Array.from(state.dupSelected), true);
+
+        dupEl('showScanHistory').onclick = () => setHistoryMode(false);
+        dupEl('showLinkHistory').onclick = () => setHistoryMode(true);
+        dupEl('openLinkHistory').onclick = () => {
+            dupEl('linkQuery').value = dupEl('linkFilter').value = '';
+            setHistoryMode(true);
+            switchView('history');
+        };
+        dupEl('linkQuery').oninput = () => {
+            clearTimeout(historyTimer);
+            historyTimer = setTimeout(loadLinkHistory, 240);
+        };
+        dupEl('linkFilter').onchange = () => loadLinkHistory();
+        dupEl('reloadLinks').onclick = () => loadLinkHistory();
+        for (const [id, delta] of [['linkPrev', -1], ['linkNext', 1]]) {
+            dupEl(id).onclick = () => {
+                loadLinkHistory(historyPage + delta);
+                dupEl('historySwitch').scrollIntoView({block: 'start'});
+            };
+        }
 
         // 冷数据
         document.getElementById('coldRefreshBtn').onclick = () => loadColdFiles(1);

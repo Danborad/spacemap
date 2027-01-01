@@ -123,6 +123,7 @@ window.SpaceAPI = (function() {
         startHardlinks: (scanId, groups) => request('/api/files/hardlink/start', {
             method: 'POST', body: JSON.stringify({ scanId, groups })
         }),
+        hardlinkHistory: params => request('/api/files/hardlink/history?' + new URLSearchParams(params), {cache: 'no-store'}),
         hardlinkStatus: (id = '') => request('/api/files/hardlink/status?id=' + encodeURIComponent(id), { cache: 'no-store' }),
         cancelHardlinks: id => request('/api/files/hardlink/cancel', {
             method: 'POST', body: JSON.stringify({ id })
