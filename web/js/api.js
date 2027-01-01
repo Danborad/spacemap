@@ -120,10 +120,12 @@ window.SpaceAPI = (function() {
             signal,
             body: JSON.stringify({ scanId, groups })
         }),
-        hardlinkFiles: (scanId, groups, signal) => request('/api/files/hardlink', {
-            signal,
-            method: 'POST',
-            body: JSON.stringify({ scanId: scanId || 0, groups })
+        startHardlinks: (scanId, groups) => request('/api/files/hardlink/start', {
+            method: 'POST', body: JSON.stringify({ scanId, groups })
+        }),
+        hardlinkStatus: (id = '') => request('/api/files/hardlink/status?id=' + encodeURIComponent(id), { cache: 'no-store' }),
+        cancelHardlinks: id => request('/api/files/hardlink/cancel', {
+            method: 'POST', body: JSON.stringify({ id })
         }),
         getUpdateStatus: () => request('/api/update/status'),
         saveUpdateConfig: (cfg) => request('/api/update/config', {

@@ -60,6 +60,12 @@ type HardlinkOutcome struct {
 // 流程：同卷校验 -> 常规文件与权限校验 -> 实时全量逐字节比对
 // -> 同目录临时硬链接 -> Rename 前 TOCTOU 与真实硬链接复核 -> os.Rename 原子覆盖 -> inode 复检。
 func HardlinkFile(ctx context.Context, database *db.DB, scanID int64, sourcePath, targetPath, expectedHash string) (HardlinkOutcome, error) {
+	return HardlinkFileWithProgress(ctx, database, scanID, sourcePath, targetPath, expectedHash, nil)
+}
+
+// HardlinkFileWithProgress reports matching byte counts once per compared block.
+// Reaching the file size does not imply the atomic replacement succeeded.
+func HardlinkFileWithProgress(ctx context.Context, database *db.DB, scanID int64, sourcePath, targetPath, expectedHash string, onCompared func(int64)) (HardlinkOutcome, error) {
 	srcClean := filepath.Clean(sourcePath)
 	dstClean := filepath.Clean(targetPath)
 	if srcClean == dstClean {
@@ -114,7 +120,7 @@ func HardlinkFile(ctx context.Context, database *db.DB, scanID int64, sourcePath
 		return HardlinkOutcome{}, errors.New("源文件与目标文件属主不同且权限受限，为防止硬链接后无权读取已跳过")
 	}
 
-	if err := verifyPair(ctx, database, scanID, srcClean, dstClean, srcInfo, dstInfo, expectedHash); err != nil {
+	if err := verifyPair(ctx, database, scanID, srcClean, dstClean, srcInfo, dstInfo, expectedHash, onCompared); err != nil {
 		return HardlinkOutcome{}, err
 	}
 
@@ -206,14 +212,14 @@ func DeleteDuplicate(ctx context.Context, database *db.DB, scanID int64, src, ds
 	if err != nil {
 		return err
 	}
-	if err := verifyPair(ctx, database, scanID, src, dst, source, target, expected); err != nil {
+	if err := verifyPair(ctx, database, scanID, src, dst, source, target, expected, nil); err != nil {
 		return err
 	}
 	return os.Remove(dst)
 }
 
 // 删除和合并共用实时复核，无论文件大小均不依赖缓存。
-func verifyPair(ctx context.Context, database *db.DB, scanID int64, src, dst string, source, target os.FileInfo, expected string) error {
+func verifyPair(ctx context.Context, database *db.DB, scanID int64, src, dst string, source, target os.FileInfo, expected string, onCompared func(int64)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -247,7 +253,7 @@ func verifyPair(ctx context.Context, database *db.DB, scanID int64, src, dst str
 	}
 	defer g.Close()
 	expected = strings.ToLower(strings.TrimSpace(expected))
-	if err := compareContents(ctx, f, g, a.Size, expected); err != nil {
+	if err := compareContents(ctx, f, g, a.Size, expected, onCompared); err != nil {
 		return err
 	}
 	if !unchanged(src, a) || !unchanged(dst, b) {
@@ -257,7 +263,7 @@ func verifyPair(ctx context.Context, database *db.DB, scanID int64, src, dst str
 }
 
 // 严格模式在逐字节比对的同时计算原报告摘要。极速模式先核对采样，再比较全部内容。
-func compareContents(ctx context.Context, f, g *os.File, size int64, expected string) error {
+func compareContents(ctx context.Context, f, g *os.File, size int64, expected string, onCompared func(int64)) error {
 	var digest hash.Hash
 	var prefix string
 	switch {
@@ -300,6 +306,9 @@ func compareContents(ctx context.Context, f, g *os.File, size int64, expected st
 			return errors.New("文件内容存在差异，已跳过操作")
 		}
 		remaining -= n
+		if onCompared != nil {
+			onCompared(n)
+		}
 		if leaf != nil {
 			_, _ = leaf.Write(bufA[:n])
 			if remaining == 0 || (size-remaining)%fullHashChunkSize == 0 {

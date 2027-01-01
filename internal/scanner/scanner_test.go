@@ -990,3 +990,26 @@ func TestWideDirectoryAcrossBatches(t *testing.T) {
 		t.Fatalf("folder totals: %+v %v", folders, err)
 	}
 }
+
+func TestHardlinkCancelDuringComparison(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "source"), filepath.Join(dir, "copy")
+	const size = 2 << 20
+	for _, path := range []string{src, dst} {
+		if err := os.WriteFile(path, make([]byte, size), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var done int64
+	_, err := scanner.HardlinkFileWithProgress(ctx, nil, 0, src, dst, "", func(n int64) { done += n; cancel() })
+	if !errors.Is(err, context.Canceled) || done <= 0 || done >= size {
+		t.Fatalf("progress: %d err: %v", done, err)
+	}
+	a, _ := os.Stat(src)
+	b, _ := os.Stat(dst)
+	if os.SameFile(a, b) {
+		t.Fatal("cancel replaced target")
+	}
+}

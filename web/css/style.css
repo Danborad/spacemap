@@ -1081,7 +1081,7 @@ button, input, select { font: inherit; color: inherit; }
     .filter-inputs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; width: 100%; }
     .filter-inputs .text-input, .filter-inputs .inline-label { grid-column: 1 / -1; max-width: none; min-width: 0; }
     .filter-inputs .select-input { width: 100%; min-width: 0; }
-    #dupModeSelect, #dupMinSizeSelect, #fileSortSelect { grid-column: 1 / -1; }
+    #fileSortSelect { grid-column: 1 / -1; }
     .filter-inputs .btn, .filter-bar > .btn { grid-column: 1 / -1; width: 100%; }
     .file-table-wrap { max-height: none; overflow-x: auto; overflow-y: visible; }
     .file-table-wrap thead th { position: static; }
@@ -1156,4 +1156,75 @@ button, input, select { font: inherit; color: inherit; }
     .file-table .col-type { grid-area: 3 / 1 / 4 / 3; }
     .file-table .col-time { grid-area: 4 / 1 / 5 / -1; }
     .file-table .col-act { grid-area: 5 / 1 / 6 / -1; }
+}
+
+/* 查重设置、报告和清理操作分区。大批次复核时保留可见进度。 */
+.dup-controls, .dup-actions, .link-card {
+    background: var(--surface-solid);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 14px 16px;
+    margin-bottom: 12px;
+    font-size: 12px;
+}
+.dup-controls, .dup-actions, .dup-choices, #dupSummary, .link-metrics {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
+}
+.dup-controls label, #dupSelectedCount { font-weight: 700; color: var(--ink-sub); }
+.dup-controls select { min-width: 122px; background-color: var(--bg); }
+.dup-controls label:nth-of-type(2) { margin-left: 10px; }
+#runDupCheckBtn { margin-left: auto; min-width: 108px; }
+#dupSummary { margin: 16px 2px 12px; gap: 6px 14px; line-height: 1.6; color: var(--ink-sub); }
+#dupSummary strong, .dup-saving { color: var(--emerald); }
+#dupSummary strong { font-size: 14px; }
+.dup-note { color: var(--ink-muted); margin-left: auto; font-weight: 500; }
+.dup-actions { justify-content: space-between; padding-block: 10px; }
+.dup-choices { gap: 6px; }
+#dupSelectedCount { margin-right: 6px; }
+#dupBulkDeleteBtn { color: var(--danger); }
+.dup-group-head { background: var(--surface-solid); padding: 12px 16px; }
+.dup-group-head strong { font-size: 14px; }
+.dup-hash { font: 11px ui-monospace, monospace; }
+.group-num { margin-right: 10px; color: var(--ink-muted); }
+.dup-file-row { padding: 11px 16px; }
+.dup-file-row:has(.dup-cb:checked) { background: var(--emerald-soft); }
+.dup-file-name { cursor: pointer; text-align: left; background: none; border: none; font-weight: 700; font-size: 13px; }
+.dup-file-name:hover { text-decoration: underline; }
+.dup-file-meta { font-size: 11px; font-variant-numeric: tabular-nums; }
+.dup-file-path { line-height: 1.55; color: var(--ink-sub); }
+.dup-busy :is(.dup-cb, [data-hl-group], [data-del-path]) { display: none; }
+#dupPager { font-size: 12px; color: var(--ink-sub); }
+.link-card { border-color: var(--line-strong); display: grid; gap: 10px; font-variant-numeric: tabular-nums; }
+.link-live { position: sticky; top: 0; z-index: 8; border-color: var(--neon-deep); box-shadow: var(--shadow-md); }
+.link-head { display: flex; align-items: center; gap: 12px; }
+#linkStage { font-size: 14px; }
+#linkPct { font-size: 17px; font-weight: 800; color: var(--emerald); margin-left: auto; }
+#linkStop { flex-shrink: 0; }
+.link-live #linkStop { color: var(--danger); }
+.link-metrics { gap: 6px 18px; color: var(--ink-sub); }
+.link-metrics b { color: var(--ink-main); margin-left: 3px; }
+#linkSaved { color: var(--emerald); }
+#linkCurrent { color: var(--ink-sub); display: flex; gap: 6px 16px; flex-wrap: wrap; }
+#linkCurrent span { min-width: 0; flex: 1 1 220px; color: var(--ink-main); }
+.dup-file-path, #linkCurrent span { direction: rtl; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#linkCurrent span { unicode-bidi: plaintext; }
+@media (max-width: 860px) {
+    .dup-controls { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 12px; }
+    .dup-controls label:nth-of-type(2) { margin-left: 0; }
+    .dup-controls select { width: 100%; min-width: 0; }
+    .dup-controls button { grid-column: 1/-1; width: 100%; }
+    .dup-note { margin: 0; }
+    .dup-choices { gap: 5px; }
+    .dup-choices .btn { padding-inline: 8px; }
+    .dup-group-head, .dup-file-row, .dup-actions, .dup-controls, .link-card { padding: 12px; }
+    .dup-group-head-right { justify-content: space-between; width: 100%; }
+    .dup-hash { font-size: 10px; }
+    .link-head { gap: 6px; }
+    #linkStage { font-size: 12px; }
+    #linkPct { font-size: 14px; }
+    #linkStop { padding-inline: 8px; }
+    .link-metrics { font-size: 11px; gap: 5px 10px; }
+    .link-live { top: 4px; }
+    .dup-file-path { white-space: nowrap; }
+    .dup-controls label { margin-left: 0; }
 }

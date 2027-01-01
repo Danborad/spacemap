@@ -433,3 +433,90 @@ func TestVerifiedDuplicateDeletion(t *testing.T) {
 		t.Fatal("ordinary deletion failed")
 	}
 }
+
+func TestBackgroundHardlinkProgress(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("SCAN_PATHS", root)
+	cfg := &config.Config{Platform: config.PlatformDocker, DataDir: t.TempDir()}
+	d, err := db.Open(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	mgr := scanner.NewManager(d)
+	authDB, err := db.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer authDB.Close()
+	srv := New(cfg, d, auth.New(authDB), mgr, nil, nil)
+	defer srv.StopHardlinks(context.Background())
+	a, b := filepath.Join(root, "a"), filepath.Join(root, "b")
+	const size = 2 << 20
+	for _, name := range []string{a, b} {
+		if err := os.WriteFile(name, make([]byte, size), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id, err := mgr.ScanSync(context.Background(), root, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := scanner.FindDuplicates(context.Background(), d, id, 1)
+	if err != nil || report.GroupCount != 1 {
+		t.Fatalf("report %v, %v", report, err)
+	}
+	request := func(method, url string, body any, code int) linkProgress {
+		t.Helper()
+		payload, _ := json.Marshal(body)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, "/api/files/hardlink/"+url, bytes.NewReader(payload))
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != code {
+			t.Fatalf("%s: %d %s", url, rec.Code, rec.Body.String())
+		}
+		var resp struct{ Data linkProgress }
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp.Data
+	}
+	body := map[string]any{"scanId": id, "groups": []scanner.HardlinkGroupRequest{{Hash: report.Groups[0].Hash, Source: a, Targets: []string{b, b, filepath.Join(root, "missing")}}}}
+	// Hold the only DB connection so cancellation and conflict checks are deterministic.
+	d.Conn().SetMaxOpenConns(1)
+	conn, err := d.Conn().Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	p := request("POST", "start", body, 200)
+	if !p.Running || p.Total != 3 || p.ID == "" {
+		t.Fatal(p)
+	}
+	request("POST", "start", body, 409)
+	request("POST", "cancel", map[string]string{"id": "stale"}, 409)
+	request("POST", "cancel", map[string]string{"id": p.ID}, 200)
+	conn.Close()
+	wait := func(id string) linkProgress {
+		for i := 0; i < 500; i++ {
+			p := request("GET", "status?id="+id, nil, 200)
+			if !p.Running {
+				return p
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal("hardlink timed out")
+		return linkProgress{}
+	}
+	if x := wait(p.ID); !x.Cancelled || x.Linked != 0 {
+		t.Fatal(x)
+	}
+	next := request("POST", "start", body, 200)
+	x := wait(next.ID)
+	if x.Linked != 1 || x.Skipped != 1 || x.Failed != 1 || x.VerifiedBytes != size || x.TotalBytes != 3*size || x.ProcessedBytes != x.TotalBytes || x.SavedBytes != size || x.Result == nil || len(x.Result.Linked) != 1 {
+		t.Fatalf("bad final progress: %+v", x)
+	}
+	if request("GET", "status?id="+p.ID, nil, 200).Result != nil {
+		t.Fatal("stale request received another result")
+	}
+}

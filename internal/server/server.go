@@ -29,6 +29,7 @@ type Server struct {
 	sched    *scheduler.Service
 	upd      *updater.Manager
 	fileOpMu sync.Mutex
+	links    linkTracker
 	handler  http.Handler
 }
 
@@ -83,6 +84,9 @@ func New(cfg *config.Config, database *db.DB, authMgr *auth.Manager, scanMgr *sc
 	mux.HandleFunc("GET /api/file/details", s.handleFileDetails)
 	mux.HandleFunc("POST /api/files/delete", s.handleDeleteFiles)
 	mux.HandleFunc("POST /api/files/hardlink", s.handleHardlinkFiles)
+	mux.HandleFunc("POST /api/files/hardlink/start", s.handleHardlinkFiles)
+	mux.HandleFunc("GET /api/files/hardlink/status", s.handleLinkStatus)
+	mux.HandleFunc("POST /api/files/hardlink/cancel", s.handleLinkCancel)
 
 	// 在线检查更新、下载套件包与热重启升级
 	mux.HandleFunc("GET /api/update/status", s.handleUpdateStatus)

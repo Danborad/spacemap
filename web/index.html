@@ -18,7 +18,7 @@
             } catch (e) {}
         })();
     </script>
-    <link rel="stylesheet" href="./css/style.css?v=2.5.6">
+    <link rel="stylesheet" href="./css/style.css?v=2.5.7">
     <script src="./assets/echarts.min.js"></script>
 </head>
 <body>
@@ -77,7 +77,7 @@
                         </div>
                         <div class="brand-copy">
                             <span class="brand-name">SpaceMap</span>
-                            <span id="appVersionBadge" class="version-pill">v2.5.6</span>
+                            <span id="appVersionBadge" class="version-pill">v2.5.7</span>
                         </div>
                     </div>
 
@@ -339,35 +339,48 @@
                     <!-- 视图 3：重复文件精确清理 -->
                     <section id="view-duplicates" class="view-panel">
                         <div class="panel-body">
-                            <div class="filter-bar">
-                                <div class="filter-inputs">
-                                    <label class="inline-label" for="dupMinSizeSelect">最小阈值：</label>
+                            <div class="dup-controls">
+                                    <label for="dupMinSizeSelect">文件大小</label>
                                     <select id="dupMinSizeSelect" class="select-input">
-                                        <option value="1024">≥ 1 KB（严格）</option>
-                                        <option value="1048576" selected>≥ 1 MB（推荐）</option>
+                                        <option value="1024">≥ 1 KB</option>
+                                        <option value="1048576" selected>≥ 1 MB</option>
                                         <option value="10485760">≥ 10 MB</option>
                                         <option value="104857600">≥ 100 MB</option>
                                         <option value="524288000">≥ 500 MB</option>
                                         <option value="1073741824">≥ 1 GB</option>
+                                        <option value="2147483649">&gt; 2 GB</option>
                                     </select>
+                                    <label for="dupModeSelect">查重方式</label>
                                     <select id="dupModeSelect" class="select-input" title="选择查重校验模式">
-                                        <option value="full" selected>全量严格校验（多核 BLAKE2b）</option>
-                                        <option value="fast">极速多点校验（16 点采样）</option>
+                                        <option value="full" selected>全量校验 · BLAKE2b</option>
+                                        <option value="fast">极速采样 · 16 点</option>
                                     </select>
                                     <button id="runDupCheckBtn" class="btn btn-neon">开始查重</button>
                                     <button id="cancelDupCheckBtn" class="btn btn-danger hidden">停止查重</button>
-                                    <button id="dupSelectKeepNewestBtn" class="btn btn-secondary hidden">保留最新 · 勾选旧副本</button>
-                                    <button id="dupSelectKeepOldestBtn" class="btn btn-secondary hidden">保留最旧 · 勾选新副本</button>
-                                </div>
-                                <div class="dup-bulk-actions">
-                                    <button id="dupHardlinkAllBtn" class="btn btn-neon hidden" title="将所有重复组中同卷副本替换为硬链接以释放空间">一键全部硬链接</button>
-                                    <button id="dupBulkHardlinkBtn" class="btn btn-secondary hidden" title="将已勾选的重复副本替换为硬链接">硬链接选中</button>
-                                    <button id="dupBulkDeleteBtn" class="btn btn-danger hidden">删除选中副本</button>
-                                </div>
                             </div>
-                            <div id="dupOperation" class="table-meta hidden" role="status">
-                                <span id="dupOperationText"></span>
-                                <button id="stopDupOperation" class="btn btn-danger btn-sm">停止后续操作</button>
+                            <div id="linkCard" class="link-card hidden">
+                                <div class="link-head">
+                                    <strong id="linkStage" role="status"></strong>
+                                    <span id="linkPct"></span>
+                                    <button class="btn btn-secondary btn-sm" id="linkStop">停止合并</button>
+                                </div>
+                                <div class="dup-progress-track" role="progressbar" aria-label="硬链接总进度" aria-valuemin="0" aria-valuemax="100" id="linkTrack">
+                                    <div id="linkBar" class="dup-progress-fill"></div>
+                                </div>
+                                <div class="link-metrics">
+                                    <span>已处理副本 <b id="linkCount"></b></span>
+                                    <span>已复核 <b id="linkBytes"></b></span>
+                                    <span>平均速度 <b id="linkSpeed"></b></span>
+                                    <span id="linkTime"></span>
+                                    <span>已节省 <b id="linkSaved"></b></span>
+                                </div>
+                                <div id="linkCurrent"></div>
+                            </div>
+                            <div id="dupOperation" class="dup-progress-card hidden" role="status">
+                                <div class="dup-progress-top">
+                                    <strong id="dupOperationText"></strong>
+                                    <button id="stopDupOperation" class="btn btn-danger btn-sm">停止后续操作</button>
+                                </div>
                             </div>
                             <div id="dupProgressBanner" class="dup-progress-card hidden">
                                 <div class="dup-progress-top">
@@ -388,8 +401,26 @@
                                 </div>
                                 <div id="dupProgPath" class="progress-path"></div>
                             </div>
-                            <div id="dupSummary" class="table-meta">极速采样只筛选疑似副本。删除或合并前会逐字节复核，内容不同的文件会保留。</div>
+                            <div id="dupSummary" class="table-meta">极速采样可快速筛选疑似副本。删除或合并前会逐字节复核，内容不同的文件会保留。</div>
+                            <div id="dupActions" class="dup-actions hidden">
+                                <div class="dup-choices">
+                                    <span id="dupSelectedCount">批量勾选</span>
+                                    <button id="dupSelectKeepNewestBtn" class="btn btn-secondary btn-sm hidden" title="保留每组最新文件，勾选其余副本">保留最新</button>
+                                    <button id="dupSelectKeepOldestBtn" class="btn btn-secondary btn-sm hidden" title="保留每组最旧文件，勾选其余副本">保留最旧</button>
+                                    <button id="dupClear" class="btn btn-ghost btn-sm hidden">清空选择</button>
+                                </div>
+                                <div class="dup-bulk-actions">
+                                    <button id="dupHardlinkAllBtn" class="btn btn-neon hidden">全部硬链接</button>
+                                    <button id="dupBulkHardlinkBtn" class="btn btn-neon hidden">硬链接选中</button>
+                                    <button id="dupBulkDeleteBtn" class="btn btn-secondary hidden">复核并删除</button>
+                                </div>
+                            </div>
                             <div id="dupGroupsContainer" class="dup-groups"></div>
+                            <div id="dupPager" class="pager hidden">
+                                <button id="dupPrev" class="btn btn-secondary btn-sm">上一页</button>
+                                <span id="dupPageInfo"></span>
+                                <button id="dupNext" class="btn btn-secondary btn-sm">下一页</button>
+                            </div>
                         </div>
                     </section>
 
@@ -783,10 +814,10 @@
     <!-- Toast 消息容器 -->
     <div id="toastContainer" class="toast-container"></div>
 
-    <script type="module" src="./js/ugos-bridge.js?v=2.5.6"></script>
-    <script src="./js/utils.js?v=2.5.6"></script>
-    <script src="./js/api.js?v=2.5.6"></script>
-    <script src="./js/charts.js?v=2.5.6"></script>
-    <script src="./js/app.js?v=2.5.6"></script>
+    <script type="module" src="./js/ugos-bridge.js?v=2.5.7"></script>
+    <script src="./js/utils.js?v=2.5.7"></script>
+    <script src="./js/api.js?v=2.5.7"></script>
+    <script src="./js/charts.js?v=2.5.7"></script>
+    <script src="./js/app.js?v=2.5.7"></script>
 </body>
 </html>

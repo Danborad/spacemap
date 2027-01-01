@@ -25,7 +25,7 @@
             title: '重复文件',
             sub: () => '',
             tag: () => state.dupReport && state.dupReport.groupCount
-                ? `${state.dupReport.groupCount} 组 · 预计可释放 ${U.formatBytes(state.dupReport.reclaimableBytes)}`
+                ? `${state.dupReport.groupCount} 组`
                 : ''
         },
         coldFiles: {
@@ -84,6 +84,9 @@
         wasDupScanning: false,
         dupLiveSnap: null,
         dupOperation: null,
+        dupPage: 0,
+        linkJob: null,
+        linkStarting: false,
 
         // 冷数据
         coldPage: 1,
@@ -1260,6 +1263,10 @@
     function resetDuplicateReport() {
         state.dupSelected.clear();
         state.dupReport = null;
+        state.dupPage = 0;
+        dupEl('dupActions').classList.add('hidden');
+        dupEl('dupPager').classList.add('hidden');
+        if (!linkBusy()) dupEl('linkCard').classList.add('hidden');
         document.getElementById('dupGroupsContainer').innerHTML = '';
         document.getElementById('dupSelectKeepNewestBtn').classList.add('hidden');
         document.getElementById('dupSelectKeepOldestBtn').classList.add('hidden');
@@ -1290,13 +1297,14 @@
     }
 
     async function syncDuplicateStatusOnce() {
+        syncLinkProgress();
         const snap = await API.duplicatesStatus();
         handleDuplicateStatus(snap);
     }
 
     function restoreDupNavBadge() {
         const badge = document.getElementById('navDupCount');
-        if (!badge) return;
+        if (!badge || linkBusy()) return;
         if (state.dupReport && state.dupReport.groupCount > 0) {
             badge.textContent = String(state.dupReport.groupCount);
             badge.classList.remove('hidden');
@@ -1383,11 +1391,11 @@
             cancelProgBtn.textContent = '停止查重';
         }
         if (runBtn) {
-            runBtn.disabled = !!state.dupOperation;
+            runBtn.disabled = !!state.dupOperation || !!linkBusy();
             runBtn.textContent = '开始查重';
         }
-        if (minSizeSel) minSizeSel.disabled = false;
-        if (modeSel) modeSel.disabled = false;
+        if (minSizeSel) minSizeSel.disabled = !!linkBusy() || !!state.dupOperation;
+        if (modeSel) modeSel.disabled = !!linkBusy() || !!state.dupOperation;
 
         if (state.wasDupScanning) {
             state.wasDupScanning = false;
@@ -1443,10 +1451,11 @@
     }
 
     async function runDuplicateCheck() {
-        if (!state.currentScanId || state.dupOperation) return;
+        if (!state.currentScanId || state.dupOperation || linkBusy() || state.wasDupScanning) return;
         const minSize = Number(document.getElementById('dupMinSizeSelect').value || 1048576);
         const mode = document.getElementById('dupModeSelect')?.value || 'full';
         try {
+            dupEl('runDupCheckBtn').disabled = true;
             const snap = await API.startDuplicates(state.currentScanId, minSize, mode);
             handleDuplicateStatus(snap);
             ensureDupPolling();
@@ -1454,6 +1463,7 @@
             if (err.status === 409) {
                 syncDuplicateStatusOnce().catch(() => {});
             }
+            lockDupControls();
             U.toast('查重失败: ' + err.message, 'error');
         }
     }
@@ -1506,6 +1516,8 @@
 
     function updateDupActionBtns() {
         const n = state.dupSelected.size;
+        dupEl('dupSelectedCount').textContent = n ? '已选 ' + n + ' 项' : '批量勾选';
+        dupEl('dupClear').classList.toggle('hidden', n === 0);
         const hlBtn = document.getElementById('dupBulkHardlinkBtn');
         const delBtn = document.getElementById('dupBulkDeleteBtn');
         const hlAllBtn = document.getElementById('dupHardlinkAllBtn');
@@ -1519,8 +1531,8 @@
         }
         if (hlAllBtn) {
             const hasGroups = !!(state.dupReport && state.dupReport.groupCount > 0);
-            hlAllBtn.classList.toggle('hidden', !hasGroups || !state.writable);
-            hlAllBtn.textContent = (state.dupReport && state.dupReport.mode === 'fast') ? '全量复核并全部硬链接' : '一键全部硬链接';
+            hlAllBtn.classList.toggle('hidden', !hasGroups || !state.writable || n > 0);
+            hlAllBtn.textContent = '全部硬链接';
         }
     }
 
@@ -1587,9 +1599,131 @@
         return { jobs, estimatedSavedBytes, skippedCrossDev };
     }
 
+    const dupEl = id => document.getElementById(id);
+    const linkBusy = () => state.linkStarting || state.linkJob?.running;
+    const reportThreshold = n => n === 2147483649 ? '> 2 GB' : '≥ ' + U.formatBytes(n).replace('.00 ', ' ');
+    let linkTimer;
+    let linkSeq = 0;
+
+    function lockDupControls() {
+        const busy = !!(linkBusy() || state.dupOperation);
+        dupEl('scanNowBtn').disabled = !!linkBusy() || state.wasScanning;
+        for (const id of ['runDupCheckBtn', 'dupModeSelect', 'dupMinSizeSelect']) {
+            dupEl(id).disabled = busy || state.wasDupScanning;
+        }
+        dupEl('dupActions').classList.toggle('hidden', busy || !state.dupReport?.groupCount || !state.writable);
+        dupEl('dupGroupsContainer').classList.toggle('dup-busy', busy);
+        dupEl('dupGroupsContainer').querySelectorAll('.dup-cb, [data-del-path], [data-hl-group]').forEach(el => {
+            if (busy && !el.disabled) {
+                el.dataset.locked = '1';
+                el.disabled = true;
+            } else if (!busy && el.dataset.locked) {
+                delete el.dataset.locked;
+                el.disabled = false;
+            }
+        });
+    }
+
+    function showLinkProgress(p) {
+        const done = p.linked + p.skipped + p.failed;
+        const ratio = p.totalBytes ? p.processedBytes / p.totalBytes : done / p.total;
+        const pct = p.running ? Math.min(99.9, ratio * 100) : p.cancelled ? Math.min(100, ratio * 100) : 100;
+        const speed = p.elapsedMs > 0 ? p.verifiedBytes * 1000 / p.elapsedMs : 0;
+        const remaining = Math.max(0, p.totalBytes - p.processedBytes);
+        const card = dupEl('linkCard');
+        card.classList.remove('hidden');
+        card.classList.toggle('link-live', p.running);
+        const label = p.running ? (p.stopping ? '正在停止' : p.current ? '硬链接 · 逐字节复核' : '正在准备硬链接')
+            : p.cancelled ? '硬链接已停止' : p.failed ? '硬链接结束，部分文件未合并' : '硬链接完成';
+        dupEl('linkStage').textContent = label + (p.scanId === state.currentScanId ? '' : '（其他快照）');
+        dupEl('linkPct').textContent = pct.toFixed(1) + '%';
+        dupEl('linkBar').style.width = pct + '%';
+        dupEl('linkTrack').setAttribute('aria-valuenow', pct.toFixed(1));
+        dupEl('linkCount').textContent = done + ' / ' + p.total;
+        dupEl('linkBytes').textContent = U.formatBytes(p.verifiedBytes) + (p.totalBytes ? ' / ' + U.formatBytes(p.totalBytes) : '');
+        dupEl('linkSpeed').textContent = speed ? U.formatBytes(speed) + '/s' : '—';
+        dupEl('linkTime').textContent = !p.running ? '用时 ' + U.formatDuration(p.elapsedMs)
+            : speed && p.elapsedMs >= 1000 && remaining ? '预计剩余 ' + U.formatDuration(Math.ceil(remaining / speed) * 1000) : '正在估算用时';
+        dupEl('linkSaved').textContent = U.formatBytes(p.savedBytes);
+        const counts = '已合并 ' + p.linked + ' · 跳过 ' + p.skipped + ' · 失败 ' + p.failed;
+        const detail = p.running ? p.current : p.result?.failed[0]?.error || p.result?.skipped[0]?.reason;
+        const line = dupEl('linkCurrent');
+        line.textContent = counts;
+        if (detail) {
+            const name = document.createElement('span');
+            name.textContent = p.running ? detail.split('/').slice(-2).join('/') : detail;
+            name.title = detail;
+            line.appendChild(name);
+        }
+        const stop = dupEl('linkStop');
+        stop.disabled = p.stopping;
+        stop.textContent = !p.running ? '关闭' : p.stopping ? '停止中…' : '停止合并';
+        stop.onclick = async () => {
+            if (!p.running) {
+                state.linkJob = null;
+                card.classList.add('hidden');
+                return;
+            }
+            stop.disabled = true;
+            try {
+                await API.cancelHardlinks(p.id);
+            } catch (err) {
+                if (err.status !== 409) U.toast('停止失败：' + err.message, 'error');
+            }
+            syncLinkProgress();
+        };
+        const badge = dupEl('navDupCount');
+        if (p.running) {
+            badge.textContent = Math.floor(pct) + '%';
+            badge.classList.remove('hidden');
+        } else restoreDupNavBadge();
+    }
+
+    // Poll a single job. Late responses cannot overwrite a newer task.
+    async function syncLinkProgress() {
+        if (state.linkStarting) return;
+        const seq = ++linkSeq;
+        clearTimeout(linkTimer);
+        const id = state.linkJob?.running ? state.linkJob.id : sessionStorage.getItem('spacemap_link_id') || '';
+        let p;
+        try {
+            p = await API.hardlinkStatus(id);
+        } catch (err) {
+            if (seq !== linkSeq || !id) return;
+            dupEl('linkStage').textContent = '进度暂时不可用，正在重连…';
+            linkTimer = setTimeout(syncLinkProgress, 2500);
+            return;
+        }
+        if (seq !== linkSeq) return;
+        if (!p?.running && (!id || id !== p.id || !p.result)) {
+            if (id) {
+                sessionStorage.removeItem('spacemap_link_id');
+                state.linkJob = null;
+                dupEl('linkCard').classList.add('hidden');
+                lockDupControls();
+                U.toast('未找到上次硬链接任务，请重新查重确认结果', 'info');
+            }
+            return;
+        }
+        const changed = state.linkJob?.id !== p.id || !p.running;
+        state.linkJob = p;
+        showLinkProgress(p);
+        if (changed) lockDupControls();
+        if (p.running) {
+            sessionStorage.setItem('spacemap_link_id', p.id);
+            linkTimer = setTimeout(syncLinkProgress, 600);
+            return;
+        }
+        sessionStorage.removeItem('spacemap_link_id');
+        await applyLinkResult(p.scanId, p.result);
+        if (state.view !== 'duplicates') U.toast(dupEl('linkStage').textContent + '，已合并 ' + p.linked + ' 个副本', 'info');
+        if (p.cancelled) U.toast('已停止，已完成的硬链接仍然保留', 'info');
+    }
+
     function startDupOperation(text) {
         const controller = new AbortController();
         state.dupOperation = controller;
+        lockDupControls();
         document.getElementById('dupOperationText').textContent = text;
         document.getElementById('dupOperation').classList.remove('hidden');
         document.getElementById('stopDupOperation').onclick = () => controller.abort();
@@ -1599,6 +1733,7 @@
 
     function endDupOperation() {
         state.dupOperation = null;
+        lockDupControls();
         document.getElementById('dupOperation').classList.add('hidden');
         document.getElementById('stopDupOperation').onclick = null;
         document.getElementById('runDupCheckBtn').disabled = state.wasDupScanning;
@@ -1612,7 +1747,7 @@
     }
 
     async function confirmAndHardlinkGroups(groups, selectedSet) {
-        if (state.dupOperation || state.wasDupScanning) {
+        if (linkBusy() || state.dupOperation || state.wasDupScanning) {
             U.toast('请等待当前查重或清理操作完成', 'info');
             return;
         }
@@ -1655,92 +1790,75 @@
             okText: `确认硬链接 (${targetCount})`,
             okClass: 'btn-neon'
         });
-        if (!ok || scanId !== state.currentScanId || state.dupOperation) return;
+        if (!ok || scanId !== state.currentScanId || state.dupOperation || linkBusy()) return;
 
-        const signal = startDupOperation('正在逐字节复核并合并副本…');
-        const hlAllBtn = document.getElementById('dupHardlinkAllBtn');
-        const hlBulkBtn = document.getElementById('dupBulkHardlinkBtn');
-        const grpBtns = Array.from(document.querySelectorAll('[data-hl-group]'));
-        const prevAllText = hlAllBtn ? hlAllBtn.textContent : '';
-        const prevBulkText = hlBulkBtn ? hlBulkBtn.textContent : '';
-        if (hlAllBtn) { hlAllBtn.disabled = true; hlAllBtn.textContent = '硬链接处理中...'; }
-        if (hlBulkBtn) { hlBulkBtn.disabled = true; hlBulkBtn.textContent = '硬链接处理中...'; }
-        grpBtns.forEach(b => { b.disabled = true; });
-
+        state.linkStarting = true;
+        ++linkSeq;
+        lockDupControls();
         try {
-            const res = await API.hardlinkFiles(scanId, jobs, signal);
-            const linked = res.linked || [];
-            const skipped = res.skipped || [];
-            const failed = res.failed || [];
-            const savedBytes = Number(res.savedBytes) || 0;
-
-            if (scanId === state.currentScanId && linked.length > 0 && state.dupReport && Array.isArray(state.dupReport.groups)) {
-                const inodeByPath = new Map();
-                linked.forEach(it => {
-                    inodeByPath.set(it.target, it.inodeKey);
-                    state.dupSelected.delete(it.target);
-                });
-
-                const nextGroups = [];
-                let totalReclaim = 0;
-                let totalFiles = 0;
-                state.dupReport.groups.forEach(g => {
-                    const updatedFiles = (g.files || []).map(f =>
-                        inodeByPath.has(f.path) ? { ...f, inodeKey: inodeByPath.get(f.path) } : f
-                    );
-                    const distinct = countDistinctPhysicalInodes(updatedFiles);
-                    if (distinct >= 2) {
-                        const reclaim = (distinct - 1) * (Number(g.size) || 0);
-                        totalReclaim += reclaim;
-                        totalFiles += updatedFiles.length;
-                        nextGroups.push({
-                            ...g,
-                            files: updatedFiles,
-                            count: updatedFiles.length,
-                            reclaimableBytes: reclaim
-                        });
-                    }
-                });
-
-                state.dupReport = {
-                    ...state.dupReport,
-                    groups: nextGroups,
-                    groupCount: nextGroups.length,
-                    duplicateFiles: totalFiles,
-                    reclaimableBytes: totalReclaim
-                };
-                renderDuplicates(state.dupReport);
-                updatePageHeader();
-
-                if (state.currentScanId) {
-                    try {
-                        const ov = await API.scanOverview(state.currentScanId);
-                        state.overviewData = ov;
-                        renderOverviewKPIAndSegments();
-                    } catch (_) {}
-                }
-            }
-
-            if (linked.length > 0) {
-                const extra = [];
-                if (skipped.length) extra.push(`跳过 ${skipped.length} 个`);
-                if (failed.length) extra.push(`失败 ${failed.length} 个，${failed[0].error}`);
-                const suffix = extra.length ? `（${extra.join('，')}）` : '';
-                U.toast(`成功硬链接 ${linked.length} 个副本，节省 ${U.formatBytes(savedBytes)}${suffix}`, failed.length ? 'info' : 'ok');
-            } else if (failed.length > 0) {
-                U.toast('硬链接失败: ' + (failed[0].error || '未知错误'), 'error');
-            } else if (skipped.length > 0) {
-                U.toast('已跳过: ' + (skipped[0].reason || '无需重复链接'), 'info');
-            }
+            const job = await API.startHardlinks(scanId, jobs);
+            state.linkJob = job;
+            sessionStorage.setItem('spacemap_link_id', job.id);
+            showLinkProgress(job);
+            dupEl('linkCard').scrollIntoView({ block: 'nearest' });
         } catch (err) {
-            if (err.name === 'AbortError') await handleDupInterruption(scanId);
-            else U.toast('硬链接请求失败: ' + err.message, 'error');
+            U.toast('硬链接请求失败：' + err.message, 'error');
         } finally {
-            endDupOperation();
-            if (hlAllBtn) { hlAllBtn.disabled = false; hlAllBtn.textContent = prevAllText; }
-            if (hlBulkBtn) { hlBulkBtn.disabled = false; hlBulkBtn.textContent = prevBulkText; }
-            grpBtns.forEach(b => { b.disabled = false; });
-            updateDupActionBtns();
+            state.linkStarting = false;
+            lockDupControls();
+            syncLinkProgress();
+        }
+    }
+
+    async function applyLinkResult(scanId, res) {
+        const linked = res.linked || [];
+
+        if (scanId === state.currentScanId && linked.length > 0 && state.dupReport && Array.isArray(state.dupReport.groups)) {
+            const inodeByPath = new Map();
+            linked.forEach(it => {
+                inodeByPath.set(it.target, it.inodeKey);
+                state.dupSelected.delete(it.target);
+            });
+
+            const nextGroups = [];
+            let totalReclaim = 0;
+            let totalFiles = 0;
+            state.dupReport.groups.forEach(g => {
+                const updatedFiles = (g.files || []).map(f =>
+                    inodeByPath.has(f.path) ? { ...f, inodeKey: inodeByPath.get(f.path) } : f
+                );
+                const distinct = countDistinctPhysicalInodes(updatedFiles);
+                if (distinct >= 2) {
+                    const reclaim = (distinct - 1) * (Number(g.size) || 0);
+                    totalReclaim += reclaim;
+                    totalFiles += updatedFiles.length;
+                    nextGroups.push({
+                        ...g,
+                        files: updatedFiles,
+                        count: updatedFiles.length,
+                        reclaimableBytes: reclaim
+                    });
+                }
+            });
+
+            state.dupReport = {
+                ...state.dupReport,
+                groups: nextGroups,
+                groupCount: nextGroups.length,
+                duplicateFiles: totalFiles,
+                reclaimableBytes: totalReclaim
+            };
+            renderDuplicates(state.dupReport);
+            updatePageHeader();
+
+        }
+        if (scanId === state.currentScanId && linked.length > 0) {
+            try {
+                const ov = await API.scanOverview(scanId);
+                if (state.currentScanId !== scanId) return;
+                state.overviewData = ov;
+                renderOverviewKPIAndSegments();
+            } catch (_) {}
         }
     }
 
@@ -1751,23 +1869,46 @@
         const keepOldBtn = document.getElementById('dupSelectKeepOldestBtn');
         const countBadge = document.getElementById('navDupCount');
 
+        const pageSize = 20;
+        const pageCount = Math.ceil((report?.groups?.length || 0) / pageSize);
+        state.dupPage = Math.min(state.dupPage, Math.max(0, pageCount - 1));
+        const offset = state.dupPage * pageSize;
+        dupEl('dupPager').classList.toggle('hidden', pageCount <= 1);
+        dupEl('dupPageInfo').textContent = (state.dupPage + 1) + ' / ' + pageCount;
+        dupEl('dupPrev').disabled = !state.dupPage;
+        dupEl('dupNext').disabled = state.dupPage + 1 >= pageCount;
+        const changePage = delta => {
+            state.dupPage += delta;
+            renderDuplicates(report);
+            (linkBusy() ? dupEl('linkCard') : dupEl('dupSummary')).scrollIntoView({ block: 'start' });
+        };
+        dupEl('dupPrev').onclick = () => changePage(-1);
+        dupEl('dupNext').onclick = () => changePage(1);
+        dupEl('dupClear').onclick = () => {
+            state.dupSelected.clear();
+            renderDuplicates(report);
+        };
         const skippedNote = report?.skippedFiles ? ` · 跳过 ${report.skippedFiles} 个已变化或无法读取的文件` : '';
         if (!report || !report.groups || !report.groups.length) {
-            summary.textContent = `未发现满足阈值（≥ ${U.formatBytes(report ? report.minSize : 0)}）的内容重复文件。${skippedNote}`;
+            summary.textContent = `未发现满足阈值（${reportThreshold(report?.minSize || 0)}）的内容重复文件。${skippedNote}`;
             box.innerHTML = '<div style="padding:36px;text-align:center;color:var(--ink-muted);font-size:13px;">未发现重复文件</div>';
             keepNewBtn.classList.add('hidden');
             keepOldBtn.classList.add('hidden');
             countBadge.classList.add('hidden');
             updateDupActionBtns();
+            lockDupControls();
             return;
         }
 
         const isFastMode = report.mode === 'fast';
-        const modeNote = isFastMode ? ' · 极速采样结果，删除或合并前会逐字节复核' : '';
+        const modeNote = isFastMode ? '极速采样 · 疑似重复' : '全量校验';
         const partialNote = report.partial ? ' · 部分结果（已手动停止）' : '';
         countBadge.textContent = String(report.groupCount);
         countBadge.classList.remove('hidden');
-        summary.textContent = `共发现 ${report.groupCount} 组${isFastMode ? '疑似重复' : '重复'}文件（${report.duplicateFiles} 个文件），预计可释放 ${U.formatBytes(report.reclaimableBytes)} 空间${modeNote}${partialNote}${skippedNote}`;
+        summary.innerHTML = `<span class="badge ${isFastMode ? 'badge-warn' : 'badge-ok'}">${modeNote}</span>
+            <span>${reportThreshold(report.minSize)} · ${report.groupCount} 组 · ${report.duplicateFiles.toLocaleString()} 个文件${partialNote}${skippedNote}</span>
+            <span>预计可释放 <strong>${U.formatBytes(report.reclaimableBytes)}</strong></span>
+            <span class="dup-note">合并和删除前逐字节复核${pageCount > 1 ? ' · 批量勾选覆盖所有页' : ''}</span>`;
         keepNewBtn.classList.remove('hidden');
         keepOldBtn.classList.remove('hidden');
         updateDupActionBtns();
@@ -1778,9 +1919,10 @@
             if (s.startsWith('fast:')) return `采样指纹: ${s.slice(5, 21)}...`;
             return `SHA256: ${s.slice(0, 16)}...`;
         };
-        const groupHlBtnText = isFastMode ? '全量复核并硬链接' : '硬链接本组';
+        const groupHlBtnText = '硬链接本组';
 
-        box.innerHTML = report.groups.map((g, gIdx) => {
+        box.innerHTML = report.groups.slice(offset, offset + pageSize).map((g, i) => {
+            const gIdx = offset + i;
             const inodeCounts = new Map();
             (g.files || []).forEach(f => {
                 if (f.inodeKey) {
@@ -1803,9 +1945,9 @@
                         <div class="dup-file-main">
                             <input type="checkbox" class="dup-cb" data-path="${U.escapeHtml(f.path)}" ${checked ? 'checked' : ''}>
                             <div style="min-width:0;flex:1;">
-                                <strong class="dup-file-name" title="${U.escapeHtml(f.name)}">${U.escapeHtml(f.name)}</strong>
+                                <button class="dup-file-name" data-detail-path="${U.escapeHtml(f.path)}" title="${U.escapeHtml(f.name)}">${U.escapeHtml(f.name)}</button>
                                 <div class="dup-file-meta">${linkedBadge} 修改于 ${U.formatTimeSec(f.mtime)}</div>
-                                <div class="dup-file-path" title="${U.escapeHtml(f.path)}">${U.escapeHtml(f.path)}</div>
+                                <div class="dup-file-path" title="${U.escapeHtml(f.path)}"><bdi>${U.escapeHtml(f.parentPath || parentDirPath(f.path))}</bdi></div>
                             </div>
                         </div>
                         <div class="path-item-actions">
@@ -1821,8 +1963,8 @@
                 <div class="dup-group">
                     <div class="dup-group-head">
                         <div>
-                            <strong>单文件 ${U.formatBytes(g.size)}</strong> · ${g.count} 个副本 ·
-                            <span style="color:var(--amber);font-weight:700;">预计可释放 ${U.formatBytes(g.reclaimableBytes)}</span>
+                            <span class="group-num">#${gIdx+1}</span> <strong>${U.formatBytes(g.size)}</strong> × ${g.count} ·
+                            <span class="dup-saving">可释放 ${U.formatBytes(g.reclaimableBytes)}</span>
                         </div>
                         <div class="dup-group-head-right">
                             <span class="dup-hash">${U.escapeHtml(formatDupHashLabel(g.hash))}</span>
@@ -1834,6 +1976,7 @@
             `;
         }).join('');
 
+        lockDupControls();
         box.querySelectorAll('.dup-cb').forEach(cb => {
             cb.onchange = () => {
                 if (cb.checked) state.dupSelected.add(cb.dataset.path);
@@ -2515,7 +2658,7 @@
 
     async function confirmAndDelete(paths, duplicates = false) {
         if (!paths || !paths.length) return;
-        if (state.dupOperation) {
+        if (state.dupOperation || linkBusy()) {
             U.toast('请等待当前复核完成', 'info');
             return;
         }
@@ -2557,7 +2700,7 @@
             items,
             okText: duplicates ? `复核并删除 (${paths.length})` : `确认永久删除 (${paths.length})`
         });
-        if (!ok || scanId !== state.currentScanId || state.dupOperation) return;
+        if (!ok || scanId !== state.currentScanId || state.dupOperation || linkBusy()) return;
 
         try {
             const res = duplicates
@@ -2676,7 +2819,7 @@
         } else {
             stopScanPolling();
             banner.classList.add('hidden');
-            scanBtn.disabled = false;
+            scanBtn.disabled = !!linkBusy();
             if (heroScanBtn) {
                 heroScanBtn.disabled = false;
                 heroScanBtn.textContent = '立即开始首次扫描';

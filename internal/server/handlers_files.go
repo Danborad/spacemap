@@ -112,8 +112,20 @@ func (s *Server) handleDeleteDuplicates(w http.ResponseWriter, r *http.Request) 
 	s.deleteFiles(w, r, body.ScanID, items)
 }
 
+// Serialize task starts with mutations so a second request cannot get queued
+// behind a long merge and run unexpectedly hours later.
+func (s *Server) beginFileOperation(w http.ResponseWriter) bool {
+	if s.fileOpMu.TryLock() {
+		return true
+	}
+	writeJSONError(w, http.StatusConflict, "有文件操作正在进行，请稍后再试")
+	return false
+}
+
 func (s *Server) deleteFiles(w http.ResponseWriter, r *http.Request, scanID int64, items []deletion) {
-	s.fileOpMu.Lock()
+	if !s.beginFileOperation(w) {
+		return
+	}
 	defer s.fileOpMu.Unlock()
 
 	saved := s.savedPathStrings()
@@ -175,151 +187,6 @@ func (s *Server) deleteFiles(w http.ResponseWriter, r *http.Request, scanID int6
 	writeJSONOk(w, map[string]any{
 		"deleted": deleted,
 		"failed":  failed,
-	})
-}
-
-func (s *Server) handleHardlinkFiles(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		ScanID int64                          `json:"scanId"`
-		Groups []scanner.HardlinkGroupRequest `json:"groups"`
-	}
-	if err := decodeJSONBody(r, &body); err != nil || body.ScanID <= 0 || len(body.Groups) == 0 {
-		writeJSONError(w, http.StatusBadRequest, "请提供要创建硬链接的重复文件分组")
-		return
-	}
-
-	if (s.scanMgr != nil && s.scanMgr.IsRunning()) || (s.dupMgr != nil && s.dupMgr.IsRunning()) {
-		writeJSONError(w, http.StatusConflict, "当前正在执行扫描或查重任务，请等待完成后再执行硬链接")
-		return
-	}
-
-	s.fileOpMu.Lock()
-	defer s.fileOpMu.Unlock()
-
-	saved := s.savedPathStrings()
-	linked := make([]scanner.HardlinkLinkedItem, 0)
-	skipped := make([]scanner.HardlinkSkippedItem, 0)
-	failed := make([]scanner.HardlinkFailedItem, 0)
-	seenTargets := make(map[string]bool)
-	usedSources := make(map[string]bool)
-	var totalSaved int64
-
-	for _, grp := range body.Groups {
-		if r.Context().Err() != nil {
-			break
-		}
-		if len(grp.Targets) == 0 {
-			continue
-		}
-		hashHex := strings.TrimSpace(grp.Hash)
-		if !scanner.IsValidDuplicateHash(hashHex) {
-			for _, rawTarget := range grp.Targets {
-				failed = append(failed, scanner.HardlinkFailedItem{
-					Path:  rawTarget,
-					Error: "缺少有效的查重指纹，请先完成查重后再硬链接",
-				})
-			}
-			continue
-		}
-		if err := rejectLeafSymlink(grp.Source); err != nil {
-			for _, rawTarget := range grp.Targets {
-				failed = append(failed, scanner.HardlinkFailedItem{
-					Path:  rawTarget,
-					Error: "源路径安全检查未通过: " + err.Error(),
-				})
-			}
-			continue
-		}
-		resolvedSource, _, err := s.cfg.ResolveAuthorizedPath(grp.Source, saved, false, true)
-		if err != nil {
-			for _, rawTarget := range grp.Targets {
-				failed = append(failed, scanner.HardlinkFailedItem{
-					Path:  rawTarget,
-					Error: "源文件路径校验失败: " + err.Error(),
-				})
-			}
-			continue
-		}
-		usedSources[resolvedSource] = true
-
-		for _, rawTarget := range grp.Targets {
-			if r.Context().Err() != nil {
-				break
-			}
-			if err := rejectLeafSymlink(rawTarget); err != nil {
-				failed = append(failed, scanner.HardlinkFailedItem{
-					Path:  rawTarget,
-					Error: err.Error(),
-				})
-				continue
-			}
-			resolvedTarget, _, err := s.cfg.ResolveAuthorizedPath(rawTarget, saved, false, true)
-			if err != nil {
-				failed = append(failed, scanner.HardlinkFailedItem{
-					Path:  rawTarget,
-					Error: err.Error(),
-				})
-				continue
-			}
-			if seenTargets[resolvedTarget] {
-				skipped = append(skipped, scanner.HardlinkSkippedItem{
-					Path:   resolvedTarget,
-					Reason: "重复请求已跳过",
-				})
-				continue
-			}
-			if usedSources[resolvedTarget] {
-				skipped = append(skipped, scanner.HardlinkSkippedItem{
-					Path:   resolvedTarget,
-					Reason: "该文件在本批操作中被作为保留源文件，已跳过",
-				})
-				continue
-			}
-			if !config.IsPathWritable(filepath.Dir(resolvedTarget)) {
-				failed = append(failed, scanner.HardlinkFailedItem{
-					Path:  resolvedTarget,
-					Error: "目标目录为只读状态或当前用户无写入权限",
-				})
-				continue
-			}
-
-			outcome, err := scanner.HardlinkFile(r.Context(), s.database, body.ScanID, resolvedSource, resolvedTarget, hashHex)
-			if err != nil {
-				failed = append(failed, scanner.HardlinkFailedItem{
-					Path:  resolvedTarget,
-					Error: err.Error(),
-				})
-				continue
-			}
-			seenTargets[resolvedTarget] = true
-			if outcome.SkippedReason != "" {
-				skipped = append(skipped, scanner.HardlinkSkippedItem{
-					Path:   resolvedTarget,
-					Reason: outcome.SkippedReason,
-				})
-				continue
-			}
-
-			_ = s.database.UpdateHardlinkedFileInScans(resolvedTarget, outcome.OldInodeKey, outcome.InodeKey)
-			linked = append(linked, scanner.HardlinkLinkedItem{
-				Source:   resolvedSource,
-				Target:   resolvedTarget,
-				Size:     outcome.Size,
-				InodeKey: outcome.InodeKey,
-			})
-			totalSaved += outcome.SavedBytes
-		}
-	}
-
-	if len(linked) > 0 && s.dupMgr != nil {
-		s.dupMgr.ClearReport()
-	}
-
-	writeJSONOk(w, map[string]any{
-		"linked":     linked,
-		"skipped":    skipped,
-		"failed":     failed,
-		"savedBytes": totalSaved,
 	})
 }
 

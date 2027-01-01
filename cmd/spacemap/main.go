@@ -69,6 +69,7 @@ func main() {
 		srv.CancelDuplicateCheck()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_ = httpServer.Shutdown(ctx)
+		srv.StopHardlinks(ctx)
 		cancel()
 		_ = database.Close()
 	case err := <-errCh:
@@ -85,6 +86,7 @@ func main() {
 		srv.CancelDuplicateCheck()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_ = httpServer.Shutdown(ctx)
+		srv.StopHardlinks(ctx)
 		cancel()
 		_ = database.Close()
 

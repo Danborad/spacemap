@@ -14,6 +14,10 @@ import (
 )
 
 func (s *Server) handleScanStart(w http.ResponseWriter, r *http.Request) {
+	if !s.beginFileOperation(w) {
+		return
+	}
+	defer s.fileOpMu.Unlock()
 	var body struct {
 		Path     string `json:"path"`
 		MaxDepth int    `json:"maxDepth"`
@@ -116,6 +120,10 @@ func (s *Server) handleListScans(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteScan(w http.ResponseWriter, r *http.Request) {
+	if !s.beginFileOperation(w) {
+		return
+	}
+	defer s.fileOpMu.Unlock()
 	scanID, ok := parsePathID(r.PathValue("id"))
 	if !ok {
 		writeJSONError(w, http.StatusBadRequest, "无效的扫描 ID")
@@ -312,6 +320,10 @@ func (s *Server) handleColdFiles(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleScanDuplicates(w http.ResponseWriter, r *http.Request) {
+	if !s.beginFileOperation(w) {
+		return
+	}
+	defer s.fileOpMu.Unlock()
 	scanID, ok := parsePathID(r.PathValue("id"))
 	if !ok {
 		writeJSONError(w, http.StatusBadRequest, "无效的扫描 ID")
@@ -344,6 +356,10 @@ func (s *Server) handleScanDuplicates(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleScanDuplicatesStart(w http.ResponseWriter, r *http.Request) {
+	if !s.beginFileOperation(w) {
+		return
+	}
+	defer s.fileOpMu.Unlock()
 	scanID, ok := parsePathID(r.PathValue("id"))
 	if !ok {
 		writeJSONError(w, http.StatusBadRequest, "无效的扫描 ID")

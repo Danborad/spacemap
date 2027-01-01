@@ -52,6 +52,10 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
+	if s.links.snapshot("").Running {
+		writeJSONError(w, http.StatusConflict, "请等待硬链接任务结束再更新")
+		return
+	}
 	if err := s.upd.StartApply(); err != nil {
 		writeJSONError(w, http.StatusConflict, err.Error())
 		return
