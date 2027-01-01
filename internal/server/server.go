@@ -54,6 +54,14 @@ func New(cfg *config.Config, database *db.DB, authMgr *auth.Manager, scanMgr *sc
 	mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
 	mux.HandleFunc("POST /api/auth/password", s.handleAuthPassword)
 
+	// Package Center polls without a SpaceMap browser session.
+	if cfg.Platform == config.PlatformDSM {
+		for _, method := range []string{"GET", "POST"} {
+			mux.HandleFunc(method+" /dsm/packages", s.handleDSMPackages)
+			mux.HandleFunc(method+" /dsm/packages/{$}", s.handleDSMPackages)
+		}
+	}
+
 	// 根目录、已保存路径与定时计划
 	mux.HandleFunc("GET /api/roots", s.handleGetRoots)
 	mux.HandleFunc("POST /api/saved-folders", s.handleSaveFolders)

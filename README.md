@@ -1,4 +1,4 @@
-# SpaceMap v2.6.5 - NAS 存储空间可视化分析器
+# SpaceMap v2.6.6 - NAS 存储空间可视化分析器
 
 SpaceMap 是一款参考群晖存储空间分析器设计的轻量级 NAS 空间分析工具，采用 **Go 单二进制 + SQLite + 纯离线前端** 架构，原生支持 **飞牛 fnOS (`.fpk`)**、**威联通 QNAP (`.qpkg`)**、**绿联 UGOS Pro (`.upk`)**、**群晖 DSM 7 (`.spk`)** 与 **Docker** 部署，同时兼容 `x86_64` 与 `ARM64` 架构。
 
@@ -30,10 +30,10 @@ chmod +x scripts/build-all.sh
 ```
 
 打包产物位于 `dist/` 目录：
-- **飞牛 fnOS**：`dist/spacemap_2.6.5_x86.fpk`、`dist/spacemap_2.6.5_arm64.fpk`
-- **威联通 QNAP**：`dist/SpaceMap_2.6.5_x86_64.qpkg`、`dist/SpaceMap_2.6.5_arm_64.qpkg`
-- **绿联 UGOS Pro**：`dist/SpaceMap_2.6.5_amd64.upk`、`dist/SpaceMap_2.6.5_arm64.upk`
-- **群晖 DSM** 支持 `dist/SpaceMap_2.6.5_x86_64.spk` 和 `dist/SpaceMap_2.6.5_armv8.spk`
+- **飞牛 fnOS**：`dist/spacemap_2.6.6_x86.fpk`、`dist/spacemap_2.6.6_arm64.fpk`
+- **威联通 QNAP**：`dist/SpaceMap_2.6.6_x86_64.qpkg`、`dist/SpaceMap_2.6.6_arm_64.qpkg`
+- **绿联 UGOS Pro**：`dist/SpaceMap_2.6.6_amd64.upk`、`dist/SpaceMap_2.6.6_arm64.upk`
+- **群晖 DSM** 支持 `dist/SpaceMap_2.6.6_x86_64.spk` 和 `dist/SpaceMap_2.6.6_armv8.spk`
 - **裸二进制**：`dist/bin/spacemap-linux-amd64`、`dist/bin/spacemap-linux-arm64`
 
 ### 群晖 DSM 7 安装方式
@@ -42,6 +42,10 @@ chmod +x scripts/build-all.sh
 2. 在可信内网使用默认 HTTP 5000 端口登录 DSM，从主菜单点击 SpaceMap，或在套件中心点击「打开」。如旧桌面快捷方式仍跳转浏览器，请从主菜单重新添加快捷方式。若使用 HTTPS、自定义管理端口或系统不支持内嵌窗口，请在独立浏览器中访问 `http://群晖IP:7080/`。SpaceMap 使用独立的访问密码，不继承 DSM 登录状态。请先在「设置」启用访问密码，避免将端口直接暴露到公网。
 3. 在「控制面板 → 共享文件夹 → 编辑 → 权限 → 系统内部用户」选择 SpaceMap。先对需要分析的共享文件夹授予只读权限，在 SpaceMap 设置中点击「刷新目录」。套件账号的访问权限与 File Station 登录账号独立。输入共享名、`/共享名/子目录` 或完整路径即可添加，多卷同名时请使用完整路径。卷上能看到名称但无法读取的目录只会显示在「暂不可扫描」中。删除和硬链接需要读写权限，硬链接还要求同一文件系统并满足系统的链接权限。
 4. 套件发现 `/volume数字/` 下可访问的目录，跳过系统目录、符号链接、`@eaDir`、`#recycle` 和 `#snapshot`。更新时从应用下载新版 `.spk` 并在套件中心手动覆盖安装。扫描数据位于套件的持久化 var 目录，升级前请先结束正在运行的任务。
+
+**套件中心在线更新（试用）**。从旧版升级时，请先覆盖安装 v2.6.6 或更新版本的 SPK，刷新 DSM 桌面。然后在「套件中心 → 设置 → 套件来源 → 新增」中填写名称 SpaceMap、位置 `http://127.0.0.1:7080/dsm/packages`。此地址供同一台群晖读取，只在 SpaceMap 运行时可用，不要在电脑浏览器中打开。卸载或停用服务前请移除此来源。
+
+SpaceMap 根据自动检查或手动「检查更新」的结果提供本机架构对应的正式版。首次检查前列出已安装版本。请在套件中心刷新列表并确认更新。仅支持本项目默认仓库，群晖须能访问 GitHub 下载文件。若 DSM 不接受本机来源，或使用自定义仓库，请在 SpaceMap「设置」中点击「下载群晖安装包」或「复制下载链接」，再通过套件中心手动安装。无需给套件管理员权限。
 
 若旧版打开后在 DSM 管理端口显示“页面不存在”，可先直接访问 `http://群晖IP:7080/`。请在套件中心手动覆盖安装 v2.6.4 或更新的 `.spk`，刷新 DSM 桌面后从主菜单重新打开 SpaceMap。无需卸载，旧的 `/3rdparty/SpaceMap/index.html` 书签请替换为直连地址。
 
@@ -59,7 +63,7 @@ chmod +x scripts/build-all.sh
 
 ## Docker 部署
 
-`latest` 跟随正式版本，也可用 `2.6.5` 或 `v2.6.5` 固定版本。开发分支镜像使用 `dev` 或 `sha-<短提交号>`。从 2.5.3 或更早版本升级后，首次启动会重建部分索引，旧版秒级查重缓存会在下次查重时重新计算。
+`latest` 跟随正式版本，也可用 `2.6.6` 或 `v2.6.6` 固定版本。开发分支镜像使用 `dev` 或 `sha-<短提交号>`。从 2.5.3 或更早版本升级后，首次启动会重建部分索引，旧版秒级查重缓存会在下次查重时重新计算。
 
 ```yaml
 services:

@@ -129,3 +129,13 @@ func (s *Server) handleUpdateDownloadPackage(w http.ResponseWriter, r *http.Requ
 		"status":    s.upd.GetStatus(),
 	})
 }
+
+// This endpoint serves public release metadata only, without the API envelope.
+func (s *Server) handleDSMPackages(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackRemote(r.RemoteAddr) || s.upd == nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"packages": s.upd.DSMPackages()})
+}

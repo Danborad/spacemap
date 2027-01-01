@@ -558,3 +558,40 @@ func TestDSMPackageUpdate(t *testing.T) {
 		}
 	}
 }
+
+func TestDSMCatalog(t *testing.T) {
+	const base = "https://github.com/Danborad/spacemap/releases/download/"
+	for arch, suffix := range map[string]string{"amd64": "x86_64", "arm64": "armv8"} {
+		m := New(&config.Config{Platform: config.PlatformDSM, Version: "2.6.6"}, nil, nil, nil)
+		m.archOverride = arch
+		installed := m.DSMPackages()
+		if len(installed) != 1 || installed[0].Version != "2.6.6-20606" || installed[0].Link != base+"v2.6.6/SpaceMap_2.6.6_"+suffix+".spk" {
+			t.Fatalf("bad initial catalog: %+v", installed)
+		}
+		link := base + "v2.10.3/SpaceMap_2.10.3_" + suffix + ".spk"
+		m.status = UpdateStatus{HasUpdate: true, LatestVersion: "2.10.3", PackageDownloadURL: link, TotalBytes: 400}
+		if got := m.DSMPackages()[0]; got.Version != "2.10.3-21003" || got.Link != link || got.Size != 400 {
+			t.Fatalf("bad update: %+v", got)
+		}
+		for _, bad := range []string{"", "https://example.org/mirror.spk", link + "?redirect=1", base + "v2.10.3/other.spk"} {
+			m.status.PackageDownloadURL = bad
+			if got := m.DSMPackages()[0]; got.Link != installed[0].Link {
+				t.Fatalf("published invalid asset: %s", got.Link)
+			}
+		}
+		m.status.PackageDownloadURL = link
+		m.conf.Repo = "example/custom"
+		if m.DSMPackages()[0].Link != installed[0].Link {
+			t.Fatal("custom repository reached Package Center")
+		}
+		for _, invalid := range []string{"1.2", "3.0.0-beta", "../x", "2.100.1"} {
+			if _, ok := m.dsmPackage(invalid); ok {
+				t.Fatalf("invalid version %q accepted", invalid)
+			}
+		}
+		m.archOverride = "386"
+		if len(m.DSMPackages()) != 0 {
+			t.Fatal("unsupported architecture")
+		}
+	}
+}

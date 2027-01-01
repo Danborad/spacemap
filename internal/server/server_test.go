@@ -570,3 +570,39 @@ func TestDSMDesktopOrigin(t *testing.T) {
 		}
 	}
 }
+
+func TestDSMPackageSource(t *testing.T) {
+	for _, platform := range []config.PlatformType{config.PlatformDSM, config.PlatformFnOS} {
+		cfg := &config.Config{Platform: platform, Version: "2.6.6"}
+		s := New(cfg, nil, &auth.Manager{}, nil, nil, updater.New(cfg, nil, nil, nil))
+		for _, tc := range []struct {
+			method, path, remote string
+			want                 int
+		}{
+			{"GET", "/dsm/packages?arch=other", "127.0.0.1:1234", 200},
+			{"POST", "/dsm/packages/", "[::1]:1234", 200},
+			{"GET", "/dsm/packages", "192.168.1.10:1234", 404},
+			{"GET", "/dsm/packages/other", "127.0.0.1:1234", 404},
+		} {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req.RemoteAddr = tc.remote
+			rec := httptest.NewRecorder()
+			s.Handler().ServeHTTP(rec, req)
+			want := tc.want
+			if platform != config.PlatformDSM {
+				want = 404
+			}
+			if rec.Code != want {
+				t.Fatalf("%s %s: %d, want %d", platform, tc.path, rec.Code, want)
+			}
+			if want == 200 {
+				var payload struct {
+					Packages []updater.DSMPackage `json:"packages"`
+				}
+				if json.Unmarshal(rec.Body.Bytes(), &payload) != nil || len(payload.Packages) != 1 || payload.Packages[0].Package != "SpaceMap" {
+					t.Fatalf("bad response: %s", rec.Body.String())
+				}
+			}
+		}
+	}
+}

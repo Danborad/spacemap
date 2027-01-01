@@ -358,7 +358,7 @@ func (m *Manager) resolveExecutablePath() (string, error) {
 
 func (m *Manager) detectSelfUpdateCapability() (bool, string, string) {
 	if m.cfg.Platform == config.PlatformDSM {
-		return false, "请下载与当前架构匹配的 .spk，在群晖套件中心手动安装更新", ""
+		return false, "可在群晖套件中心添加本机套件来源，也可下载 .spk 手动安装", ""
 	}
 	if m.cfg.Platform == config.PlatformDocker {
 		return false, "Docker 容器环境请拉取最新镜像并重建容器完成更新", ""
@@ -857,7 +857,7 @@ func (m *Manager) Check(ctx context.Context) (UpdateStatus, error) {
 	if hasUpdate {
 		state = "available"
 		if m.cfg.Platform == config.PlatformDSM {
-			msg = fmt.Sprintf("发现新版本 v%s，请通过群晖套件中心手动安装 %s", latestClean, m.targetPackageName(latestClean))
+			msg = fmt.Sprintf("发现新版本 v%s，请在套件中心更新或下载 .spk 手动安装", latestClean)
 			if pkgURL == "" {
 				msg = "该版本暂无匹配的群晖安装包"
 			}

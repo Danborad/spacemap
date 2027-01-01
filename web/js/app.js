@@ -2511,11 +2511,22 @@
             }
         }
 
+        // A direct, user-initiated link keeps GitHub outside the DSM frame.
+        document.getElementById('dsmSource').classList.toggle('hidden', st.platform !== 'dsm');
+        const dsmLink = document.getElementById('dsmPackageLink');
+        const copyLink = document.getElementById('dsmCopyLink');
+        const dsmDownload = st.platform === 'dsm' && st.hasUpdate && /^https:\/\//i.test(st.packageDownloadUrl || '');
+        dsmLink.classList.toggle('hidden', !dsmDownload);
+        copyLink.classList.toggle('hidden', !dsmDownload);
+        if (dsmDownload) {
+            dsmLink.href = st.packageDownloadUrl;
+            copyLink.onclick = () => copyAddress(st.packageDownloadUrl);
+        } else {
+            dsmLink.removeAttribute('href');
+            copyLink.onclick = null;
+        }
         if (st.platform === 'dsm') {
-            applyBtn.classList.toggle('hidden', !st.hasUpdate);
-            applyBtn.disabled = !st.packageDownloadUrl;
-            applyBtn.title = st.selfUpdateTip || '';
-            applyBtn.textContent = st.packageDownloadUrl ? '下载群晖安装包 (.spk)' : '暂无匹配安装包';
+            applyBtn.classList.add('hidden');
         } else if (isUGOSPackageMode) {
             const canDownloadPkg = writableRoots.length > 0;
             applyBtn.classList.remove('hidden');
@@ -2602,12 +2613,7 @@
     async function triggerApplyUpdate() {
         const curRes = await loadUpdateStatus(false).catch(() => null);
         const st = curRes && curRes.status ? curRes.status : {};
-        if (st.platform === 'dsm') {
-            if (st.hasUpdate && /^https:\/\//i.test(st.packageDownloadUrl || '')) {
-                window.location.assign(st.packageDownloadUrl);
-            }
-            return;
-        }
+        if (st.platform === 'dsm') return;
         if (st.platform === 'ugos' && !st.canSelfUpdate && st.packageDownloadUrl) {
             const targetDir = document.getElementById('ugosDownloadDirSelect')?.value || '';
             try {
@@ -3231,6 +3237,7 @@
 
         document.getElementById('appVersionBadge').onclick = () => switchView('settings');
         document.getElementById('checkUpdateBtn').onclick = () => triggerCheckUpdate();
+        document.getElementById('dsmSourceCopy').onclick = () => copyAddress(document.getElementById('dsmSourceURL').textContent);
         document.getElementById('applyUpdateBtn').onclick = () => triggerApplyUpdate();
         document.getElementById('cancelUpdateBtn').onclick = async () => {
             const btn = document.getElementById('cancelUpdateBtn');

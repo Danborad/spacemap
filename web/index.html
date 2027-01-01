@@ -8,8 +8,8 @@
     <meta http-equiv="Expires" content="0">
     <title>SpaceMap - 存储空间分析器</title>
     <link rel="icon" type="image/svg+xml" href="./favicon.svg">
-    <script src="./js/theme.js?v=2.6.5"></script>
-    <link rel="stylesheet" href="./css/style.css?v=2.6.5">
+    <script src="./js/theme.js?v=2.6.6"></script>
+    <link rel="stylesheet" href="./css/style.css?v=2.6.6">
     <script src="./assets/echarts.min.js"></script>
 </head>
 <body>
@@ -74,7 +74,7 @@
                         </div>
                         <div class="brand-copy">
                             <span class="brand-name">SpaceMap</span>
-                            <span id="appVersionBadge" class="version-pill">v2.6.5</span>
+                            <span id="appVersionBadge" class="version-pill">v2.6.6</span>
                         </div>
                     </div>
 
@@ -671,6 +671,15 @@
                                     </div>
 
                                     <div id="updateTipText" class="table-meta" style="margin-top:10px;"></div>
+                                    <div id="dsmSource" class="dsm-source hidden">
+                                        <strong>套件中心在线更新 · 试用</strong>
+                                        <p>首次使用，在「套件中心 → 设置 → 套件来源 → 新增」填写名称 SpaceMap，将以下地址粘贴到「位置」。</p>
+                                        <div class="dsm-source-address">
+                                            <code id="dsmSourceURL">http://127.0.0.1:7080/dsm/packages</code>
+                                            <button type="button" class="btn btn-secondary btn-sm" id="dsmSourceCopy">复制来源</button>
+                                        </div>
+                                        <p>保持 SpaceMap 运行，检查更新后在套件中心刷新并确认更新。仅支持项目官方仓库。若系统不接受本机来源，可下载 .spk 手动安装。</p>
+                                    </div>
                                     <div class="update-repo-row">
                                         <span>项目仓库：</span>
                                         <a id="updateRepoLink" href="https://github.com/Danborad/spacemap" target="_blank" rel="noopener noreferrer">https://github.com/Danborad/spacemap</a>
@@ -692,6 +701,8 @@
 
                                     <div class="form-actions" style="margin-top:12px;">
                                         <button type="button" id="checkUpdateBtn" class="btn btn-secondary">检查更新</button>
+                                        <a id="dsmPackageLink" class="btn btn-neon hidden" target="_blank" rel="noopener noreferrer">下载群晖安装包 (.spk)</a>
+                                        <button type="button" id="dsmCopyLink" class="btn btn-secondary hidden">复制下载链接</button>
                                         <button type="button" id="applyUpdateBtn" class="btn btn-neon hidden">一键更新并重启</button>
                                         <button type="button" id="cancelUpdateBtn" class="btn btn-danger hidden">取消下载</button>
                                         <button type="button" id="openDownloadedDirBtn" class="btn btn-secondary hidden">在文件管理中查看</button>
@@ -845,11 +856,11 @@
     <!-- Toast 消息容器 -->
     <div id="toastContainer" class="toast-container"></div>
 
-    <script src="./js/paths.js?v=2.6.5"></script>
-    <script type="module" src="./js/ugos-bridge.js?v=2.6.5"></script>
-    <script src="./js/utils.js?v=2.6.5"></script>
-    <script src="./js/api.js?v=2.6.5"></script>
-    <script src="./js/charts.js?v=2.6.5"></script>
-    <script src="./js/app.js?v=2.6.5"></script>
+    <script src="./js/paths.js?v=2.6.6"></script>
+    <script type="module" src="./js/ugos-bridge.js?v=2.6.6"></script>
+    <script src="./js/utils.js?v=2.6.6"></script>
+    <script src="./js/api.js?v=2.6.6"></script>
+    <script src="./js/charts.js?v=2.6.6"></script>
+    <script src="./js/app.js?v=2.6.6"></script>
 </body>
 </html>
