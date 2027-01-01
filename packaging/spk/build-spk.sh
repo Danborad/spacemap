@@ -30,7 +30,7 @@ mkdir -p "$app/ui"/{assets,css,js}
 install -m 644 "$web/favicon.svg" "$app/ui/"
 install -m 644 "$web/assets/echarts.min.js" "$app/ui/assets/"
 install -m 644 "$web/css/style.css" "$app/ui/css/"
-install -m 644 "$web/js"/{theme,utils,api,charts,app}.js "$app/ui/js/"
+install -m 644 "$web/js"/{theme,paths,utils,api,charts,app}.js "$app/ui/js/"
 sed -e "s/<html lang=\"zh-CN\">/<html lang=\"zh-CN\" data-dsm-port=\"$port\">/" \
     -e '/ugos-bridge.js/d' "$web/index.html" > "$app/ui/index.html"
 # DSM dispatches both .url and legacy entries to a separate browser window.

@@ -8,8 +8,8 @@
     <meta http-equiv="Expires" content="0">
     <title>SpaceMap - 存储空间分析器</title>
     <link rel="icon" type="image/svg+xml" href="./favicon.svg">
-    <script src="./js/theme.js?v=2.6.4"></script>
-    <link rel="stylesheet" href="./css/style.css?v=2.6.4">
+    <script src="./js/theme.js?v=2.6.5"></script>
+    <link rel="stylesheet" href="./css/style.css?v=2.6.5">
     <script src="./assets/echarts.min.js"></script>
 </head>
 <body>
@@ -74,7 +74,7 @@
                         </div>
                         <div class="brand-copy">
                             <span class="brand-name">SpaceMap</span>
-                            <span id="appVersionBadge" class="version-pill">v2.6.4</span>
+                            <span id="appVersionBadge" class="version-pill">v2.6.5</span>
                         </div>
                     </div>
 
@@ -257,7 +257,7 @@
                                     </div>
                                     <div class="inspector-head-actions">
                                         <button id="inspectorOpenFileMgrBtn" class="btn btn-secondary btn-sm hidden" title="在绿联文件管理中打开此目录">打开目录</button>
-                                        <button id="inspectorCopySmbBtn" class="btn btn-secondary btn-sm hidden" title="复制该目录的 SMB 网络路径">复制 SMB</button>
+                                        <span id="inspectorCopy" class="hidden"></span>
                                         <span id="inspectorSize" class="inspector-size-badge">0 B</span>
                                     </div>
                                 </div>
@@ -845,10 +845,11 @@
     <!-- Toast 消息容器 -->
     <div id="toastContainer" class="toast-container"></div>
 
-    <script type="module" src="./js/ugos-bridge.js?v=2.6.4"></script>
-    <script src="./js/utils.js?v=2.6.4"></script>
-    <script src="./js/api.js?v=2.6.4"></script>
-    <script src="./js/charts.js?v=2.6.4"></script>
-    <script src="./js/app.js?v=2.6.4"></script>
+    <script src="./js/paths.js?v=2.6.5"></script>
+    <script type="module" src="./js/ugos-bridge.js?v=2.6.5"></script>
+    <script src="./js/utils.js?v=2.6.5"></script>
+    <script src="./js/api.js?v=2.6.5"></script>
+    <script src="./js/charts.js?v=2.6.5"></script>
+    <script src="./js/app.js?v=2.6.5"></script>
 </body>
 </html>

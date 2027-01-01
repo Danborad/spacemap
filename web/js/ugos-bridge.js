@@ -41,20 +41,7 @@ async function ensureReady() {
 }
 
 function normalizePath(rawPath) {
-    let p = String(rawPath || '').trim().replace(/\\/g, '/');
-    if (!p) return '';
-    if (p.length > 1) p = p.replace(/\/+$/, '');
-
-    // 将绿联沙箱映射路径还原为真实系统路径，便于文件管理器正确定位
-    const volMatch = p.match(/^\/var\/packages\/[^/]+\/shared\/(volume\d+(?:\/.*)?)$/);
-    if (volMatch) {
-        return '/' + volMatch[1];
-    }
-    const homeMatch = p.match(/^\/var\/packages\/[^/]+\/shared\/(home(?:\/.*)?)$/);
-    if (homeMatch) {
-        return '/' + homeMatch[1];
-    }
-    return p;
+    return window.SpacePaths.ugosPath(rawPath || '');
 }
 
 async function openFileManager(rawPath) {

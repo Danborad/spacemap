@@ -1,5 +1,6 @@
 (function() {
     const U = window.SpaceUtils;
+    const Paths = window.SpacePaths;
     const API = window.SpaceAPI;
     const Charts = window.SpaceCharts;
 
@@ -750,11 +751,11 @@
         const seq = state.snapshotSeq;
         const list = document.getElementById('inspectorList');
         list.textContent = '正在读取目录…';
-        document.getElementById('inspectorTitle').textContent = folderItem.path;
+        document.getElementById('inspectorTitle').textContent = Paths.manager(folderItem.path, pathContext());
         document.getElementById('inspectorSize').textContent = U.formatBytes(folderItem.size);
         updateBulkBtn('inspectorBulkDeleteBtn', state.inspectorSelected);
         syncSelectAll(list);
-        for (const id of ['inspectorDrillBtn', 'inspectorCopySmbBtn', 'inspectorOpenFileMgrBtn']) {
+        for (const id of ['inspectorDrillBtn', 'inspectorCopy', 'inspectorOpenFileMgrBtn']) {
             document.getElementById(id).classList.add('hidden');
         }
         let sub;
@@ -775,85 +776,70 @@
         if (!p) return '';
         const clean = p.replace(/\/+$/, '');
         const idx = clean.lastIndexOf('/');
-        return idx > 0 ? clean.slice(0, idx) : clean;
+        return idx === 0 ? '/' : idx > 0 ? clean.slice(0, idx) : clean;
     }
 
-    function buildSmbPaths(absPath) {
-        if (!absPath) return null;
-        const clean = absPath.replace(/\/+$/, '') || '/';
-        const host = window.location.hostname || 'localhost';
-
-        const candidates = [];
-        const roots = state.rootsData || {};
-        [...(roots.authorized || []), ...(roots.discovered || []), ...(roots.saved || [])].forEach(r => {
-            if (r && r.path) candidates.push({ path: r.path.replace(/\/+$/, ''), name: r.name || '' });
-        });
-        if (state.overviewData && state.overviewData.scan && state.overviewData.scan.rootPath) {
-            const rp = state.overviewData.scan.rootPath.replace(/\/+$/, '');
-            if (!candidates.some(c => c.path === rp)) {
-                candidates.push({ path: rp, name: rp.split('/').filter(Boolean).pop() || rp });
-            }
-        }
-
-        let matched = null;
-        for (const c of candidates) {
-            if (!c.path) continue;
-            if (clean === c.path || clean.startsWith(c.path + '/')) {
-                if (!matched || c.path.length > matched.path.length) {
-                    matched = c;
-                }
-            }
-        }
-
-        let shareName = '';
-        let rel = '';
-        if (matched) {
-            shareName = matched.name || matched.path.split('/').filter(Boolean).pop() || '';
-            rel = clean.slice(matched.path.length).replace(/^\/+/, '');
-        } else {
-            const qnapM = clean.match(/^\/share\/(?:[^/]+_DATA\/)?([^/]+)(?:\/(.*))?$/);
-            const fnosM = clean.match(/^\/vol\d+\/\d+\/([^/]+)(?:\/(.*))?$/);
-            const ugosSharedM = clean.match(/\/shared\/volume\d+\/([^/]+)(?:\/(.*))?$/);
-            const ugosM = clean.match(/^\/volume\d+\/([^/]+)(?:\/(.*))?$/);
-            if (qnapM) {
-                shareName = qnapM[1];
-                rel = qnapM[2] || '';
-            } else if (fnosM) {
-                shareName = fnosM[1];
-                rel = fnosM[2] || '';
-            } else if (ugosSharedM) {
-                shareName = ugosSharedM[1];
-                rel = ugosSharedM[2] || '';
-            } else if (ugosM) {
-                shareName = ugosM[1];
-                rel = ugosM[2] || '';
-            } else {
-                const segs = clean.split('/').filter(Boolean);
-                shareName = segs[0] || '';
-                rel = segs.slice(1).join('/');
-            }
-        }
-
-        if (!shareName) return null;
-        const win = `\\\\${host}\\${shareName}` + (rel ? `\\${rel.replace(/\//g, '\\')}` : '');
-        const mac = `smb://${host}/${shareName}` + (rel ? `/${rel}` : '');
-        const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
-        return { win, mac, preferred: isMac ? mac : win };
+    function pathContext() {
+        return state.rootsData || state.env || {};
     }
 
-    async function copySmbPath(absPath, mode = 'preferred') {
-        const smb = buildSmbPaths(absPath);
-        if (!smb) {
-            U.toast('无法解析 SMB 路径', 'error');
-            return;
-        }
-        const text = smb[mode] || smb.preferred;
+    async function copyAddress(text, prefix = '') {
         const ok = await U.copyText(text);
-        if (ok) {
-            U.toast(`已复制 SMB 路径：${text}`, 'ok');
-        } else {
-            U.toast(`复制失败，请手动复制：${text}`, 'info');
+        U.toast(ok ? prefix + '已复制：' + text : '复制失败，请手动复制：' + text, ok ? 'ok' : 'info');
+        return ok;
+    }
+
+    function directoryButtons(dir, address, inspector = false) {
+        const style = inspector ? 'btn-secondary' : 'btn-ghost';
+        return `<span class="copy-address" data-directory="${U.escapeHtml(dir)}">
+            <button class="btn ${style} btn-sm" title="复制所在目录：${U.escapeHtml(address)}">复制地址</button>
+            <button class="btn ${style} btn-sm" aria-label="选择其他地址格式" aria-haspopup="dialog" title="原始路径与 SMB">▾</button>
+        </span>`;
+    }
+
+    function addressRow(label, value, action = '复制') {
+        const text = U.escapeHtml(value);
+        return `<div class="detail-row"><div class="detail-label">${label}</div>
+            <div class="detail-val"><bdi>${text}</bdi> <button class="btn btn-secondary btn-sm" data-copy-val="${text}">${action}</button></div></div>`;
+    }
+
+    function otherAddresses(path, label = '') {
+        const roots = pathContext();
+        const smb = Paths.smb(path, roots, window.location.hostname);
+        let rows = path !== Paths.manager(path, roots) ? addressRow(label + '原始路径', path) : '';
+        if (smb) {
+            rows += addressRow(label + 'Win SMB', smb.win);
+            rows += addressRow(label + 'Mac SMB', smb.mac);
         }
+        return rows;
+    }
+
+    function showDetails(title, html, closeOnCopy = false) {
+        const modal = document.getElementById('detailModal');
+        modal.querySelector('h3').textContent = title;
+        const body = document.getElementById('detailModalBody');
+        body.innerHTML = html;
+        body.querySelectorAll('[data-copy-val]').forEach(btn => {
+            btn.onclick = async () => {
+                const ok = await copyAddress(btn.dataset.copyVal);
+                if (ok && closeOnCopy) modal.classList.add('hidden');
+            };
+        });
+        modal.classList.remove('hidden');
+        modal.querySelector('.modal-dialog').scrollTop = 0;
+    }
+
+    function bindDirectoryButtons(container) {
+        container.querySelectorAll('[data-directory]').forEach(group => {
+            const dir = group.dataset.directory;
+            const [copy, more] = group.querySelectorAll('button');
+            const getAddress = () => Paths.manager(dir, pathContext());
+            more.onclick = () => showDetails('复制目录地址',
+                addressRow('文件管理器', getAddress()) + otherAddresses(dir), true);
+            copy.onclick = async () => {
+                if (!await copyAddress(getAddress())) more.click();
+            };
+        });
     }
 
     async function openInUGOSFileManager(absPath) {
@@ -866,17 +852,12 @@
                 return;
             }
         }
-        const smb = buildSmbPaths(absPath);
-        if (smb) {
-            const ok = await U.copyText(smb.preferred);
-            U.toast(ok ? `无法直接唤起桌面文件管理，已复制 SMB 路径：${smb.preferred}` : '请在绿联桌面客户端或网页内嵌窗口中打开，或手动复制 SMB 路径访问', 'info');
-        } else {
-            U.toast('请在绿联桌面客户端或网页内嵌窗口中使用此功能', 'info');
-        }
+        await copyAddress(Paths.ugosPath(absPath), '无法打开绿联文件管理，');
     }
 
     function renderInspectorPanel(targetPath, targetSize, folders, files, canDrill) {
-        document.getElementById('inspectorTitle').textContent = targetPath || '-';
+        const address = Paths.manager(targetPath, pathContext());
+        document.getElementById('inspectorTitle').textContent = address || '-';
         document.getElementById('inspectorSize').textContent = U.formatBytes(targetSize || 0);
 
         const isUGOS = state.rootsData && state.rootsData.platform === 'ugos';
@@ -891,14 +872,10 @@
             }
         }
 
-        const copySmbBtn = document.getElementById('inspectorCopySmbBtn');
-        if (targetPath && buildSmbPaths(targetPath)) {
-            copySmbBtn.classList.remove('hidden');
-            copySmbBtn.onclick = () => copySmbPath(targetPath);
-        } else {
-            copySmbBtn.classList.add('hidden');
-            copySmbBtn.onclick = null;
-        }
+        const copyGroup = document.getElementById('inspectorCopy');
+        copyGroup.classList.toggle('hidden', !targetPath);
+        copyGroup.innerHTML = targetPath ? directoryButtons(targetPath, address, true) : '';
+        bindDirectoryButtons(copyGroup);
 
         const drillBtn = document.getElementById('inspectorDrillBtn');
         if (canDrill && targetPath && targetPath !== state.explorerPath) {
@@ -1219,6 +1196,8 @@
 
         tbody.innerHTML = items.map(f => {
             const checked = selectedSet.has(f.path);
+            const dir = f.parentPath || parentDirPath(f.path);
+            const address = Paths.manager(dir, pathContext());
             const delDisabled = !state.writable ? 'disabled title="只读目录无法删除"' : '';
             return `
                 <tr>
@@ -1229,13 +1208,13 @@
                             <button class="name-btn" data-detail-path="${U.escapeHtml(f.path)}" title="${U.escapeHtml(f.name)}">${U.escapeHtml(f.name)}</button>
                         </div>
                     </td>
-                    <td><div class="path-cell" title="${U.escapeHtml(f.path)}">${U.escapeHtml(f.parentPath || f.path)}</div></td>
+                    <td><div class="path-cell" title="${U.escapeHtml(f.path)}">${U.escapeHtml(address)}</div></td>
                     <td class="col-size"><strong>${U.formatBytes(f.size)}</strong></td>
                     <td class="col-type"><span class="badge badge-neutral">${U.escapeHtml(U.typeLabel(f.type))}</span></td>
                     <td class="col-time">${U.formatTimeSec(f.mtime)}</td>
                     <td class="col-act">
                         <div class="table-act-group">
-                            <button class="btn btn-ghost btn-sm" data-smb-dir="${U.escapeHtml(f.parentPath || parentDirPath(f.path))}" title="复制所在文件夹 SMB 路径">SMB</button>
+                            ${directoryButtons(dir, address)}
                             <button class="btn btn-ghost btn-sm" data-detail-path="${U.escapeHtml(f.path)}">详情</button>
                             <button class="btn btn-ghost btn-sm" style="color:var(--danger)" data-del-path="${U.escapeHtml(f.path)}" ${delDisabled}>删除</button>
                         </div>
@@ -1244,9 +1223,7 @@
             `;
         }).join('');
 
-        tbody.querySelectorAll('[data-smb-dir]').forEach(btn => {
-            btn.onclick = () => copySmbPath(btn.dataset.smbDir);
-        });
+        bindDirectoryButtons(tbody);
         tbody.querySelectorAll('[data-detail-path]').forEach(btn => {
             btn.onclick = () => openFileDetails(btn.dataset.detailPath);
         });
@@ -1960,6 +1937,8 @@
 
             const rowsHtml = g.files.map(f => {
                 const checked = state.dupSelected.has(f.path);
+                const dir = f.parentPath || parentDirPath(f.path);
+                const address = Paths.manager(dir, pathContext());
                 const delDisabled = !state.writable ? 'disabled' : '';
                 const isAlreadyLinked = f.inodeKey && (inodeCounts.get(f.inodeKey) || 0) > 1;
                 const linkedBadge = isAlreadyLinked ? ' <span class="badge badge-ok" style="margin-left:4px;">已硬链接</span>' : '';
@@ -1970,11 +1949,11 @@
                             <div style="min-width:0;flex:1;">
                                 <button class="dup-file-name" data-detail-path="${U.escapeHtml(f.path)}" title="${U.escapeHtml(f.name)}">${U.escapeHtml(f.name)}</button>
                                 <div class="dup-file-meta">${linkedBadge} 修改于 ${U.formatTimeSec(f.mtime)}</div>
-                                <div class="dup-file-path" title="${U.escapeHtml(f.path)}"><bdi>${U.escapeHtml(f.parentPath || parentDirPath(f.path))}</bdi></div>
+                                <div class="dup-file-path" title="${U.escapeHtml(f.path)}"><bdi>${U.escapeHtml(address)}</bdi></div>
                             </div>
                         </div>
                         <div class="path-item-actions">
-                            <button class="btn btn-ghost btn-sm" data-smb-dir="${U.escapeHtml(f.parentPath || parentDirPath(f.path))}" title="复制所在文件夹 SMB 路径">SMB</button>
+                            ${directoryButtons(dir, address)}
                             <button class="btn btn-ghost btn-sm" data-detail-path="${U.escapeHtml(f.path)}">详情</button>
                             <button class="btn btn-ghost btn-sm" style="color:var(--danger)" data-del-path="${U.escapeHtml(f.path)}" ${delDisabled}>删除</button>
                         </div>
@@ -2014,9 +1993,7 @@
                 if (grp) confirmAndHardlinkGroups([grp], null);
             };
         });
-        box.querySelectorAll('[data-smb-dir]').forEach(btn => {
-            btn.onclick = () => copySmbPath(btn.dataset.smbDir);
-        });
+        bindDirectoryButtons(box);
         box.querySelectorAll('[data-detail-path]').forEach(btn => {
             btn.onclick = () => openFileDetails(btn.dataset.detailPath);
         });
@@ -2748,34 +2725,24 @@
         try {
             const d = await API.fileDetails(filePath);
             const dirPath = parentDirPath(d.path);
-            const dirSmb = buildSmbPaths(dirPath);
-            const fileSmb = buildSmbPaths(d.path);
-            const isUGOS = state.rootsData && state.rootsData.platform === 'ugos';
-            const body = document.getElementById('detailModalBody');
-            body.innerHTML = `
+            const roots = pathContext();
+            const extras = otherAddresses(dirPath, '目录 ') + otherAddresses(d.path, '文件 ');
+            showDetails('文件详细信息', `
                 <div class="detail-row"><div class="detail-label">文件名</div><div class="detail-val"><strong>${U.escapeHtml(d.name)}</strong></div></div>
-                <div class="detail-row"><div class="detail-label">完整路径</div><div class="detail-val">${U.escapeHtml(d.path)} <button class="btn btn-ghost btn-sm" data-copy-val="${U.escapeHtml(d.path)}">复制</button>${isUGOS && dirPath ? ' <button class="btn btn-ghost btn-sm" id="detailOpenFileMgrBtn">打开所在目录</button>' : ''}</div></div>
-                ${dirSmb ? `<div class="detail-row"><div class="detail-label">目录 SMB</div><div class="detail-val">${U.escapeHtml(dirSmb.preferred)} <button class="btn btn-ghost btn-sm" data-copy-val="${U.escapeHtml(dirSmb.preferred)}">复制文件夹</button></div></div>` : ''}
-                ${fileSmb ? `<div class="detail-row"><div class="detail-label">Win SMB</div><div class="detail-val">${U.escapeHtml(fileSmb.win)} <button class="btn btn-ghost btn-sm" data-copy-val="${U.escapeHtml(fileSmb.win)}">复制</button></div></div>` : ''}
-                ${fileSmb ? `<div class="detail-row"><div class="detail-label">Mac SMB</div><div class="detail-val">${U.escapeHtml(fileSmb.mac)} <button class="btn btn-ghost btn-sm" data-copy-val="${U.escapeHtml(fileSmb.mac)}">复制</button></div></div>` : ''}
+                ${addressRow('所在目录', Paths.manager(dirPath, roots), '复制目录')}
+                ${roots.platform === 'ugos' ? '<button class="btn btn-ghost btn-sm" id="detailOpenFileMgrBtn">打开所在目录</button>' : ''}
+                ${addressRow('文件地址', Paths.manager(d.path, roots), '复制文件地址')}
+                ${extras ? `<details class="address-extras"><summary>更多地址格式 · SMB / 原始路径</summary>${extras}</details>` : ''}
                 <div class="detail-row"><div class="detail-label">文件大小</div><div class="detail-val">${U.formatBytes(d.size)} (${d.size.toLocaleString()} B)</div></div>
                 <div class="detail-row"><div class="detail-label">文件类型</div><div class="detail-val">${U.escapeHtml(U.typeLabel(d.type))} (${U.escapeHtml(d.ext || '-')})</div></div>
                 <div class="detail-row"><div class="detail-label">MIME 类型</div><div class="detail-val">${U.escapeHtml(d.mimeType)}</div></div>
                 <div class="detail-row"><div class="detail-label">修改时间</div><div class="detail-val">${U.formatTimeSec(d.modified)}</div></div>
                 <div class="detail-row"><div class="detail-label">权限状态</div><div class="detail-val">${d.writable ? '可读写' : '只读 / 无写权限'}</div></div>
-            `;
-            body.querySelectorAll('[data-copy-val]').forEach(btn => {
-                btn.onclick = async () => {
-                    const val = btn.dataset.copyVal;
-                    const ok = await U.copyText(val);
-                    U.toast(ok ? `已复制：${val}` : `复制失败：${val}`, ok ? 'ok' : 'error');
-                };
-            });
+            `);
             const detailOpenBtn = document.getElementById('detailOpenFileMgrBtn');
             if (detailOpenBtn && dirPath) {
                 detailOpenBtn.onclick = () => openInUGOSFileManager(dirPath);
             }
-            document.getElementById('detailModal').classList.remove('hidden');
         } catch (err) {
             U.toast('获取详情失败: ' + err.message, 'error');
         }
