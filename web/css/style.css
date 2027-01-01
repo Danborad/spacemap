@@ -1036,7 +1036,8 @@ button, input, select { font: inherit; color: inherit; }
 .toast.info { border-left: 3px solid var(--neon); }
 
 @media (max-width: 1120px) {
-    .split-board, .settings-grid { grid-template-columns: 1fr; }
+    .split-board { grid-template-columns: 1fr; }
+    .settings-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 860px) {
@@ -1249,3 +1250,13 @@ button, input, select { font: inherit; color: inherit; }
     .history-filters input { grid-column: 1/-1; max-width: none; }
     .link-paths { font-size: 12px; grid-template-columns: 38px minmax(0, 1fr); }
 }
+
+/* DSM launcher fallback and share permissions */
+#dsmUnavailable { max-width: 480px; margin: 12vh auto 0; line-height: 1.6; }
+#dsmUnavailable a { text-decoration: none; margin: 6px 8px 6px 0; }
+.path-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.path-heading h4 { margin: 0; }
+#dsmRestricted .path-item { flex-direction: row; align-items: center; }
+#dsmRestricted .badge, #dsmRefresh { flex-shrink: 0; }
+.add-path-row .text-input { min-width: 0; }
+.add-path-row .btn { flex-shrink: 0; }

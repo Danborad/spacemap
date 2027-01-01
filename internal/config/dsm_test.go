@@ -49,3 +49,47 @@ func TestDSMRootsDoNotExpandWithSavedFolders(t *testing.T) {
 		}
 	}
 }
+
+func TestDSMFileStationPaths(t *testing.T) {
+	roots := []RootEntry{{Name: "IDeology", Path: "/volume2/IDeology", Source: "dsm:shared"}}
+	denied := []RootEntry{{Name: "Download", Path: "/volume1/Download", Source: "dsm:denied"}}
+	for in, want := range map[string]string{
+		"/IDeology": "/volume2/IDeology", "IDeology/视频": "/volume2/IDeology/视频",
+		"/volume2/IDeology/照片": "/volume2/IDeology/照片",
+	} {
+		got, err := dsmSavedPath(in, roots, denied)
+		if err != nil || got != want {
+			t.Fatalf("%s -> %q: %v", in, got, err)
+		}
+	}
+	for _, in := range []string{"/Download", "/volume1/Download", "/IDeology/../Download", "/IDeology2", "/volume1/@appstore", "/", "/etc"} {
+		if got, err := dsmSavedPath(in, roots, denied); err == nil {
+			t.Fatalf("accepted %q: %s", in, got)
+		}
+	}
+	roots = append(roots, RootEntry{Name: "IDeology", Path: "/volume3/IDeology"})
+	if _, err := dsmSavedPath("IDeology", roots, nil); err == nil {
+		t.Fatal("ambiguous alias")
+	}
+}
+
+func TestDSMSavedSubdirectory(t *testing.T) {
+	dir := t.TempDir()
+	share := filepath.Join(dir, "IDeology")
+	sub := filepath.Join(share, "测试")
+	if err := os.MkdirAll(sub, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SCAN_PATHS", share)
+	cfg := Config{Platform: PlatformDSM}
+	r, err := cfg.ValidateSavedPath("/IDeology/测试")
+	if err != nil || r.Path != sub {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if err := os.Symlink(dir, filepath.Join(share, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg.ValidateSavedPath("IDeology/escape"); err == nil {
+		t.Fatal("symlink escaped authorized share")
+	}
+}

@@ -104,6 +104,21 @@
     };
 
     document.addEventListener('DOMContentLoaded', async () => {
+        if (API.dsmOrigin) {
+            document.getElementById('app').classList.add('hidden');
+            try {
+                if (location.protocol !== 'http:' || location.port !== '5000') throw new Error('DSM origin');
+                const env = await API.env({signal: AbortSignal.timeout(8000)});
+                if (env?.platform !== 'dsm') throw new Error('DSM service');
+                state.env = env;
+                document.getElementById('app').classList.remove('hidden');
+            } catch (_) {
+                document.getElementById('dsmDirect').href = API.dsmOrigin + '/';
+                document.getElementById('dsmRetry').onclick = () => location.reload();
+                document.getElementById('dsmUnavailable').classList.remove('hidden');
+                return;
+            }
+        }
         U.mountIcons();
         initTheme();
         bindGlobalEvents();
@@ -165,7 +180,7 @@
 
     async function checkAuthAndBoot() {
         try {
-            const env = await API.env();
+            const env = state.env || await API.env();
             state.env = env;
             document.getElementById('appVersionBadge').textContent = 'v' + (env.version || '2.1.0');
             document.getElementById('platformBadge').textContent = env.platformLabel || 'NAS 环境';
@@ -273,7 +288,8 @@
 
         if (chipsBar) {
             if (!authRoots.length) {
-                chipsBar.innerHTML = `<button class="vol-chip-more" onclick="document.querySelector('[data-view=settings]').click()">+ 前往设置添加扫描目录</button>`;
+                chipsBar.innerHTML = `<button class="vol-chip-more">+ 前往设置添加扫描目录</button>`;
+                chipsBar.querySelector('button').onclick = () => switchView('settings');
             } else {
                 const chips = authRoots.map(r => {
                     const label = nameCounts[r.name] > 1 ? `${r.name} (${r.path})` : r.name;
@@ -2174,7 +2190,21 @@
         if (data.platform === 'fnos') {
             tipEl.textContent = '飞牛 fnOS：请在「应用中心 → SpaceMap 存储分析 → 应用设置 → 访问权限」中添加允许访问的文件夹（保存后生效）。';
         } else if (data.platform === 'dsm') {
-            tipEl.textContent = '群晖 DSM 请在「控制面板 → 共享文件夹 → 编辑 → 权限 → 系统内部用户」为 SpaceMap 授权。分析只需读取权限，删除或硬链接需要读写权限。请先设置访问密码。';
+            tipEl.textContent = '请先设置访问密码。在「控制面板 → 共享文件夹 → 编辑 → 权限 → 系统内部用户」给 SpaceMap 授予只读权限，再点「刷新目录」。删除或硬链接才需要读写权限。';
+            document.getElementById('newFolderPathInput').placeholder = '共享名、/共享名/子目录 或 /volume1/共享名';
+            document.getElementById('dsmRefresh').classList.remove('hidden');
+            document.getElementById('discoveredTitle').textContent = '可扫描的共享文件夹 · ' + (data.discovered || []).length;
+            const blocked = data.unavailable || [];
+            document.getElementById('dsmRestricted').classList.toggle('hidden', blocked.length === 0);
+            document.getElementById('dsmRestrictedTitle').textContent = '暂不可扫描 · ' + blocked.length;
+            document.getElementById('dsmRestrictedList').innerHTML = blocked.map(r => `
+                <div class="path-item">
+                    <div class="path-item-info">
+                        <div class="path-item-name">${U.escapeHtml(r.name)}</div>
+                        <div class="path-item-raw">${U.escapeHtml(r.path)}</div>
+                    </div>
+                    <span class="badge badge-warn">${r.source === 'dsm:denied' ? '需读取权限' : '无法访问'}</span>
+                </div>`).join('');
         } else if (data.platform === 'qnap') {
             tipEl.textContent = '威联通 QNAP：已自动识别 /share 下的共享文件夹，无需繁琐路径映射。';
         } else if (data.platform === 'ugos') {
@@ -2245,7 +2275,7 @@
             return;
         }
         const existing = ((state.rootsData && state.rootsData.saved) || []).map(x => ({ path: x.path, name: x.name }));
-        const parts = raw.split(',').map(s => s.trim()).filter(Boolean);
+        const parts = (state.rootsData?.platform === 'dsm' ? [raw] : raw.split(',')).map(s => s.trim()).filter(Boolean);
         parts.forEach(p => {
             if (!existing.some(x => x.path === p)) {
                 existing.push({ path: p, name: p.split('/').filter(Boolean).pop() || p });
@@ -2253,10 +2283,10 @@
         });
         try {
             const res = await API.saveFolders(existing);
-            input.value = '';
             if (res.rejected && res.rejected.length) {
                 U.toast('部分路径被拒绝: ' + res.rejected.join('；'), 'error');
             } else {
+                input.value = '';
                 U.toast('扫描路径已保存', 'ok');
             }
             await loadRoots();
@@ -2867,7 +2897,7 @@
         if (state.eventSource) {
             state.eventSource.close();
         }
-        const es = new EventSource('./api/scan/events');
+        const es = new EventSource(API.apiURL('/api/scan/events'), {withCredentials: !!API.dsmOrigin});
         state.eventSource = es;
         es.addEventListener('progress', ev => {
             try {
@@ -3069,11 +3099,11 @@
 
         document.getElementById('exportCsvBtn').onclick = () => {
             if (!state.currentScanId) return U.toast('请先执行扫描', 'info');
-            window.location.href = `./api/scans/${state.currentScanId}/export?format=csv`;
+            window.location.href = API.apiURL(`/api/scans/${state.currentScanId}/export?format=csv`);
         };
         document.getElementById('exportJsonBtn').onclick = () => {
             if (!state.currentScanId) return U.toast('请先执行扫描', 'info');
-            window.location.href = `./api/scans/${state.currentScanId}/export?format=json`;
+            window.location.href = API.apiURL(`/api/scans/${state.currentScanId}/export?format=json`);
         };
 
         // 树图 / 排行 & 面包屑
@@ -3170,6 +3200,9 @@
 
         // 设置页
         document.getElementById('addFolderPathBtn').onclick = addSavedPath;
+        document.getElementById('newFolderPathInput').onkeydown = e => {
+            if (e.key === 'Enter' && !e.isComposing) addSavedPath();
+        };
         document.getElementById('schedMode').onchange = updateScheduleVisibility;
         document.getElementById('scheduleForm').onsubmit = async (e) => {
             e.preventDefault();

@@ -94,7 +94,7 @@ func (s *Server) handleGetRoots(w http.ResponseWriter, r *http.Request) {
 		savedStrs = append(savedStrs, f.Path)
 	}
 
-	discovered := s.cfg.DiscoverRoots()
+	discovered, unavailable := s.cfg.DiscoverRootStatus()
 	authorized := s.cfg.GetAuthorizedRoots(savedStrs)
 
 	savedView := make([]config.RootEntry, 0, len(saved))
@@ -121,6 +121,7 @@ func (s *Server) handleGetRoots(w http.ResponseWriter, r *http.Request) {
 		"platformLabel": s.cfg.Platform.Label(),
 		"envRestricted": envRestricted,
 		"discovered":    discovered,
+		"unavailable":   unavailable,
 		"saved":         savedView,
 		"authorized":    authorized,
 	})
@@ -146,12 +147,33 @@ func (s *Server) handleSaveFolders(w http.ResponseWriter, r *http.Request) {
 	valid := make([]db.SavedFolder, 0, len(body.Folders))
 	var rejected []string
 
+	// A revoked DSM share remains saved until explicitly removed. It does
+	// not become authorized by being present in the saved list.
+	var previous map[string]db.SavedFolder
+	if s.cfg.Platform == config.PlatformDSM {
+		saved, err := s.database.GetSavedFolders()
+		if err != nil {
+			writeJSONError(w, 500, "读取已保存路径失败")
+			return
+		}
+		previous = make(map[string]db.SavedFolder, len(saved))
+		for _, f := range saved {
+			previous[f.Path] = f
+		}
+	}
 	for _, item := range body.Folders {
 		if strings.TrimSpace(item.Path) == "" {
 			continue
 		}
 		entry, err := s.cfg.ValidateSavedPath(item.Path)
 		if err != nil {
+			if old, ok := previous[item.Path]; ok {
+				if _, exists := seen[item.Path]; !exists {
+					seen[item.Path] = struct{}{}
+					valid = append(valid, old)
+				}
+				continue
+			}
 			rejected = append(rejected, item.Path+": "+err.Error())
 			continue
 		}

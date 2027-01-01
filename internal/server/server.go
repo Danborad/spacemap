@@ -147,6 +147,11 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 			sameHost := validOrigin && (u.Host == r.Host || headerMatchesHost(r.Header.Get("X-Forwarded-Host"), u.Host))
 			loopbackRemote := isLoopbackRemote(r.RemoteAddr)
 			viaUGOSGateway := validOrigin && ((s.cfg != nil && s.cfg.Platform == config.PlatformUGOS && loopbackRemote) || strings.TrimSpace(r.Header.Get("Ugreen-User-ID")) != "")
+			// The administrator-only DSM window is served from the same NAS on
+			// the default HTTP management port. Do not trust arbitrary NAS ports.
+			host, _, hostErr := net.SplitHostPort(r.Host)
+			viaDSM := validOrigin && s.cfg != nil && s.cfg.Platform == config.PlatformDSM &&
+				hostErr == nil && host != "" && origin == "http://"+net.JoinHostPort(host, "5000")
 			sameRefererProxy := false
 			if validOrigin && loopbackRemote {
 				if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
@@ -155,7 +160,11 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 					}
 				}
 			}
-			if !sameHost && !viaUGOSGateway && !sameRefererProxy {
+			allowed := sameHost || viaUGOSGateway || sameRefererProxy
+			if s.cfg != nil && s.cfg.Platform == config.PlatformDSM {
+				allowed = viaDSM || (validOrigin && u.Host == r.Host)
+			}
+			if !allowed {
 				writeJSONError(w, http.StatusForbidden, "跨域请求被拒绝")
 				return
 			}

@@ -4,14 +4,14 @@
 
 ## 版本准备
 
-同步更新 `VERSION`、`internal/config/config.go` 的 `DefaultVersion` 和 `web/index.html` 的版本徽标、CSS 与 JS 查询参数。以 2.6.2 为例，在发布前运行以下检查。
+同步更新 `VERSION`、`internal/config/config.go` 的 `DefaultVersion` 和 `web/index.html` 的版本徽标、CSS 与 JS 查询参数。以 2.6.3 为例，在发布前运行以下检查。
 
 ```bash
-GITHUB_REF=refs/tags/v2.6.2 ./scripts/check-version.sh
+GITHUB_REF=refs/tags/v2.6.3 ./scripts/check-version.sh
 go test ./...
 ```
 
-上传前运行 `python3 packaging/spk/check-launcher.py dist/*.spk`，确认两种架构的群晖桌面与套件中心都直连 SpaceMap 服务。
+上传前运行 `python3 packaging/spk/check-launcher.py dist/*.spk`，确认两种架构的群晖桌面窗口、静态资源和 7080 服务配置正确。
 
 ## 自动构建
 

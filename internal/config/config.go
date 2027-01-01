@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-const DefaultVersion = "2.6.2"
+const DefaultVersion = "2.6.3"
 
 // PlatformType 标识当前运行环境类型。
 type PlatformType string
@@ -135,6 +135,13 @@ func (p PlatformType) Label() string {
 
 // DiscoverRoots 自动发现当前环境中可扫描的根目录。
 func (c *Config) DiscoverRoots() []RootEntry {
+	roots, _ := c.DiscoverRootStatus()
+	return roots
+}
+
+// DiscoverRootStatus also returns DSM folders that are visible but not scannable.
+func (c *Config) DiscoverRootStatus() ([]RootEntry, []RootEntry) {
+	var unavailable []RootEntry
 	seen := make(map[string]struct{})
 	var out []RootEntry
 
@@ -203,7 +210,7 @@ func (c *Config) DiscoverRoots() []RootEntry {
 	switch c.Platform {
 	case PlatformDSM:
 		if strings.TrimSpace(c.runtimeEnv("SCAN_PATHS")) == "" {
-			discoverDSMVolumes("/", addRootNamed)
+			unavailable = discoverDSMVolumes("/", addRootNamed)
 		}
 	case PlatformFnOS:
 		// 飞牛严格遵循「应用设置 -> 访问权限」授权的文件夹（TRIM_DATA_ACCESSIBLE_PATHS），
@@ -228,7 +235,7 @@ func (c *Config) DiscoverRoots() []RootEntry {
 		}
 	}
 
-	return out
+	return out, unavailable
 }
 
 type ugosCandidate struct {
@@ -502,6 +509,9 @@ func (c *Config) GetAuthorizedRoots(savedPaths []string) []RootEntry {
 		if envRestricted && !isInsideAnyRoot(realPath, discovered) {
 			continue
 		}
+		if c.Platform == PlatformDSM && checkDSMDirectory(realPath) != nil {
+			continue
+		}
 		if _, ok := seen[realPath]; ok {
 			continue
 		}
@@ -535,6 +545,19 @@ func (c *Config) ValidateSavedPath(inputPath string) (RootEntry, error) {
 	if p == "" || strings.ContainsRune(p, '\x00') {
 		return RootEntry{}, errors.New("路径不能为空")
 	}
+	restricted := c.IsEnvRestricted()
+	var discovered []RootEntry
+	if restricted {
+		roots, unavailable := c.DiscoverRootStatus()
+		discovered = roots
+		if c.Platform == PlatformDSM {
+			mapped, err := dsmSavedPath(p, roots, unavailable)
+			if err != nil {
+				return RootEntry{}, err
+			}
+			p = mapped
+		}
+	}
 	abs, err := filepath.Abs(p)
 	if err != nil {
 		return RootEntry{}, errors.New("无效路径格式")
@@ -551,11 +574,11 @@ func (c *Config) ValidateSavedPath(inputPath string) (RootEntry, error) {
 		return RootEntry{}, errors.New("不能扫描系统数据目录或程序目录")
 	}
 
-	if c.IsEnvRestricted() {
-		discovered := c.DiscoverRoots()
-		if !isInsideAnyRoot(realPath, discovered) {
-			return RootEntry{}, errors.New("路径不在已授权目录范围内")
-		}
+	if restricted && !isInsideAnyRoot(realPath, discovered) {
+		return RootEntry{}, errors.New("路径不在已授权目录范围内")
+	}
+	if c.Platform == PlatformDSM && checkDSMDirectory(realPath) != nil {
+		return RootEntry{}, errors.New("SpaceMap 无法读取此子目录，请检查共享文件夹权限")
 	}
 
 	name := filepath.Base(realPath)
@@ -598,6 +621,9 @@ func (c *Config) ResolveAuthorizedPath(inputPath string, savedPaths []string, wa
 	}
 	if wantDir && !info.IsDir() {
 		return "", nil, errors.New("路径不是目录")
+	}
+	if wantDir && c.Platform == PlatformDSM && checkDSMDirectory(realPath) != nil {
+		return "", nil, errors.New("SpaceMap 无法读取此目录，请检查共享文件夹权限")
 	}
 	if wantFile && !info.Mode().IsRegular() {
 		return "", nil, errors.New("路径不是普通文件")

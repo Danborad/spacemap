@@ -23,18 +23,25 @@ for hook in preinst postinst preuninst postuninst preupgrade postupgrade; do
 done
 echo '{"defaults":{"run-as":"package"}}' > "$pkg/conf/privilege"
 echo '{}' > "$pkg/conf/resource"
-# DSM resolves relative URLs on its own management port. Launch the service directly.
+# DSM only permits same-origin frames by default. Serve the UI from the package
+# web directory; only API requests go to the standalone HTTP service.
+web="$here/../../web"
+mkdir -p "$app/ui"/{assets,css,js}
+install -m 644 "$web/favicon.svg" "$app/ui/"
+install -m 644 "$web/assets/echarts.min.js" "$app/ui/assets/"
+install -m 644 "$web/css/style.css" "$app/ui/css/"
+install -m 644 "$web/js"/{theme,utils,api,charts,app}.js "$app/ui/js/"
+sed -e "s/<html lang=\"zh-CN\">/<html lang=\"zh-CN\" data-dsm-port=\"$port\">/" \
+    -e '/ugos-bridge.js/d' "$web/index.html" > "$app/ui/index.html"
 cat > "$app/ui/config" <<JSON
 {
     ".url": {
         "com.danborad.SpaceMap": {
-            "type": "url",
+            "type": "legacy",
             "title": "SpaceMap",
             "desc": "SpaceMap",
             "icon": "images/app_{0}.png",
-            "protocol": "http",
-            "port": "$port",
-            "url": "/",
+            "url": "/webman/3rdparty/SpaceMap/index.html",
             "allUsers": false
         }
     }

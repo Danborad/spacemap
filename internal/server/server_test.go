@@ -544,3 +544,29 @@ func TestBackgroundHardlinkProgress(t *testing.T) {
 	t.Setenv("SCAN_PATHS", t.TempDir())
 	request("GET", "history?rootPath="+url.QueryEscape(root), nil, 403)
 }
+
+func TestDSMDesktopOrigin(t *testing.T) {
+	s := &Server{cfg: &config.Config{Platform: config.PlatformDSM}}
+	h := s.corsMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) }))
+	for _, tc := range []struct {
+		origin string
+		code   int
+	}{
+		{"http://nas.local:5000", 204},
+		{"http://another.local:5000", 403},
+		{"http://nas.local:8080", 403},
+		{"https://nas.local:5000", 403},
+		{"null", 403},
+	} {
+		r := httptest.NewRequest("OPTIONS", "http://nas.local:7080/api/roots", nil)
+		r.Header.Set("Origin", tc.origin)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != tc.code {
+			t.Errorf("%s: %d", tc.origin, w.Code)
+		}
+		if tc.code == 204 && (w.Header().Get("Access-Control-Allow-Credentials") != "true" || w.Header().Get("Access-Control-Allow-Origin") != tc.origin) {
+			t.Error(w.Header())
+		}
+	}
+}

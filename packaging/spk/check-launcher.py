@@ -1,5 +1,6 @@
-"""Check both DSM launch routes in the final SPK, including the nested UI."""
+"""Verify the DSM desktop window, offline assets and standalone SPK service."""
 import json
+import re
 import sys
 import tarfile
 
@@ -11,14 +12,21 @@ def check(path):
             key, value = line.split("=", 1)
             info[key] = value.strip('"')
         with tarfile.open(fileobj=spk.extractfile("package.tgz"), mode="r:gz") as pkg:
-            config = json.load(pkg.extractfile(info["dsmuidir"] + "/config"))
-
-    app = config[".url"][info["dsmappname"]]
-    desktop = (app.get("protocol"), app.get("port"), app.get("url"))
-    center = (info["adminprotocol"], info["adminport"], info["adminurl"])
-    if app.get("type") != "url" or desktop != center or center != ("http", "7080", "/"):
-        raise SystemExit(f"{path}: unexpected DSM launcher {desktop}, Package Center {center}")
-    print(f"{path}: DSM desktop and Package Center both target http://<NAS>:7080/")
+            ui = info["dsmuidir"]
+            config = json.load(pkg.extractfile(ui + "/config"))
+            app = config[".url"][info["dsmappname"]]
+            entry = f'/webman/3rdparty/{info["package"]}/index.html'
+            if (app.get("type") != "legacy" or app.get("url") != entry
+                    or app.get("allUsers") is not False or "port" in app or "protocol" in app):
+                raise SystemExit(f"{path}: invalid desktop launcher {app}")
+            service = (info["adminprotocol"], info["adminport"], info["adminurl"])
+            page = pkg.extractfile(ui + "/index.html").read().decode()
+            if service != ("http", "7080", "/") or 'data-dsm-port="7080"' not in page:
+                raise SystemExit(f"{path}: inconsistent HTTP service settings")
+            for asset in re.findall(r'(?:src|href)="\./([^"?]+)', page):
+                if not pkg.getmember(ui + "/" + asset).isfile():
+                    raise SystemExit(f"{path}: missing {asset}")
+    print(f"{path}: DSM desktop {entry} and HTTP 7080 verified")
 
 
 if __name__ == "__main__":

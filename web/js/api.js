@@ -1,14 +1,20 @@
 window.SpaceAPI = (function() {
     let onUnauthorizedHandler = null;
+    // Only the DSM desktop copy carries this marker. Other NAS gateways keep
+    // their relative URLs, including installations mounted under a prefix.
+    const dsmPort = document.documentElement.dataset.dsmPort;
+    const dsmOrigin = dsmPort ? 'http://' + location.hostname + ':' + dsmPort : '';
+    const credentials = dsmOrigin ? 'include' : 'same-origin';
+    const apiURL = path => (dsmOrigin || '.') + path;
 
     function setUnauthorizedHandler(fn) {
         onUnauthorizedHandler = fn;
     }
 
     async function request(url, options = {}) {
-        const reqUrl = url.startsWith('/api/') ? '.' + url : url;
+        const reqUrl = apiURL(url);
         const res = await fetch(reqUrl, {
-            credentials: 'same-origin',
+            credentials,
             headers: {
                 'Content-Type': 'application/json',
                 ...(options.headers || {})
@@ -38,9 +44,11 @@ window.SpaceAPI = (function() {
 
     return {
         setUnauthorizedHandler,
-        env: () => request('/api/env'),
+        apiURL,
+        dsmOrigin,
+        env: options => request('/api/env', options),
         authStatus: async () => {
-            const res = await fetch('./api/auth/status', { credentials: 'same-origin' });
+            const res = await fetch(apiURL('/api/auth/status'), { credentials });
             return res.json();
         },
         login: (password) => request('/api/auth/login', {

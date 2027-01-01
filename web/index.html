@@ -8,20 +8,17 @@
     <meta http-equiv="Expires" content="0">
     <title>SpaceMap - 存储空间分析器</title>
     <link rel="icon" type="image/svg+xml" href="./favicon.svg">
-    <script>
-        (function() {
-            try {
-                if (window.self !== window.top) document.documentElement.classList.add('is-embedded');
-                var saved = localStorage.getItem('spacemap_theme') || 'auto';
-                var dark = saved === 'dark' || (saved === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-                document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
-            } catch (e) {}
-        })();
-    </script>
-    <link rel="stylesheet" href="./css/style.css?v=2.6.2">
+    <script src="./js/theme.js?v=2.6.3"></script>
+    <link rel="stylesheet" href="./css/style.css?v=2.6.3">
     <script src="./assets/echarts.min.js"></script>
 </head>
 <body>
+    <section id="dsmUnavailable" class="inner-card hidden" role="status">
+        <h2>SpaceMap</h2>
+        <p>当前 DSM 窗口无法连接服务。请确认套件已启动，并在可信内网使用 7080 端口打开。</p>
+        <a class="btn btn-neon" id="dsmDirect" target="_blank" rel="noopener noreferrer">在新窗口打开 SpaceMap</a>
+        <button class="btn btn-secondary" id="dsmRetry">重试</button>
+    </section>
     <div id="app" class="app-shell">
         <!-- 手机端顶栏（<= 860px） -->
         <header class="mobile-topbar">
@@ -77,7 +74,7 @@
                         </div>
                         <div class="brand-copy">
                             <span class="brand-name">SpaceMap</span>
-                            <span id="appVersionBadge" class="version-pill">v2.6.2</span>
+                            <span id="appVersionBadge" class="version-pill">v2.6.3</span>
                         </div>
                     </div>
 
@@ -551,8 +548,15 @@
                                         <button id="addFolderPathBtn" class="btn btn-neon">添加路径</button>
                                     </div>
                                     <div class="path-group">
-                                        <h4>系统授权 / 自动发现路径</h4>
+                                        <div class="path-heading">
+                                            <h4 id="discoveredTitle">系统授权 / 自动发现路径</h4>
+                                            <button id="dsmRefresh" class="btn btn-secondary btn-sm js-refresh-roots hidden">刷新目录</button>
+                                        </div>
                                         <div id="discoveredRootsList" class="path-list"></div>
+                                    </div>
+                                    <div class="path-group hidden" id="dsmRestricted">
+                                        <h4 id="dsmRestrictedTitle"></h4>
+                                        <div id="dsmRestrictedList" class="path-list"></div>
                                     </div>
                                     <div class="path-group">
                                         <h4>手动保存的扫描路径</h4>
@@ -646,7 +650,7 @@
                                     <div class="card-head">
                                         <div>
                                             <h3 class="card-title">版本与在线更新</h3>
-                                            <div class="card-sub">支持飞牛 / 威联通 / 绿联套件热更新与 SHA-256 校验</div>
+                                            <div class="card-sub">检查新版本并选择当前平台支持的更新方式</div>
                                         </div>
                                         <span id="updateStateBadge" class="badge badge-neutral">未检查</span>
                                     </div>
@@ -841,10 +845,10 @@
     <!-- Toast 消息容器 -->
     <div id="toastContainer" class="toast-container"></div>
 
-    <script type="module" src="./js/ugos-bridge.js?v=2.6.2"></script>
-    <script src="./js/utils.js?v=2.6.2"></script>
-    <script src="./js/api.js?v=2.6.2"></script>
-    <script src="./js/charts.js?v=2.6.2"></script>
-    <script src="./js/app.js?v=2.6.2"></script>
+    <script type="module" src="./js/ugos-bridge.js?v=2.6.3"></script>
+    <script src="./js/utils.js?v=2.6.3"></script>
+    <script src="./js/api.js?v=2.6.3"></script>
+    <script src="./js/charts.js?v=2.6.3"></script>
+    <script src="./js/app.js?v=2.6.3"></script>
 </body>
 </html>
